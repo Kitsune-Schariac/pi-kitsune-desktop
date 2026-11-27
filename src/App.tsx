@@ -10,6 +10,9 @@ import { Rail } from "./components/shell/Rail";
 import { SessionPane } from "./components/shell/SessionPane";
 import { StageHead } from "./components/shell/StageHead";
 import { Inspector } from "./components/shell/Inspector";
+import { RoomStageHead } from "./components/rooms/RoomStageHead";
+import { RoomTimeline } from "./components/rooms/RoomTimeline";
+import { RoomInputBar } from "./components/rooms/RoomInputBar";
 import { SettingsWindow, type SettingsSection } from "./components/settings/SettingsWindow";
 import { SkillsPanel } from "./components/panels/SkillsPanel";
 import { PackagesPanel } from "./components/panels/PackagesPanel";
@@ -19,6 +22,7 @@ import { FileViewer } from "./components/FileViewer";
 import { useThemeStore } from "./store/theme";
 import { useAgentsStore } from "./store/agents";
 import { useBridgeStore } from "./store/bridge";
+import { useRoomsStore } from "./store/rooms";
 import { useGitStore } from "./store/git";
 import { useFleetStore } from "./store/fleet";
 import { useUiStore } from "./store/ui";
@@ -30,6 +34,10 @@ export default function App() {
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
   const sessions = useSessionStore((s) => s.sessions);
   const active = activeSessionId ? sessions[activeSessionId] : null;
+  const activeRoomId = useRoomsStore((s) => s.activeRoomId);
+  const activeRoom = useRoomsStore((s) =>
+    s.activeRoomId ? s.metaById[s.activeRoomId] ?? null : null,
+  );
   const isSwitching = useSessionStore((s) => s.isSwitching);
   const loadProjects = useProjectsStore((s) => s.loadProjects);
   const respondPermission = useSessionStore((s) => s.respondPermission);
@@ -40,10 +48,11 @@ export default function App() {
   const setInspectorOpen = useUiStore((s) => s.setInspectorOpen);
 
   // cwd 用单 selector 取字符串: sessions map 随消息流频繁变, cwd 不变则不重渲染
-  const cwd = useSessionStore((s) => {
+  const sessionCwd = useSessionStore((s) => {
     const id = s.activeSessionId;
     return id ? s.sessions[id]?.cwd : undefined;
   });
+  const cwd = activeRoom?.cwd ?? sessionCwd;
   const loadGitStatus = useGitStore((s) => s.loadStatus);
 
   // 浮层路由: 抽屉 (Skill/Package) 与设置窗共用单一 state; 设置窗记目标分区 (Rail 快捷入口)
@@ -54,12 +63,13 @@ export default function App() {
   // 悬浮输入卡高度: 动态撑开消息区底部留白, 避免高输入框遮挡最后一条消息
   const [inputBarH, setInputBarH] = useState(0);
 
-  // 启动即加载侧边栏数据、本机 Agent 运行时探测与桥接全局配置
+  // 启动即加载侧边栏数据、本机 Agent 运行时探测、桥接全局配置与群聊列表
   useEffect(() => {
     loadProjects();
     useThemeStore.getState().init();
     void useAgentsStore.getState().loadAgents();
     void useBridgeStore.getState().loadConfig();
+    void useRoomsStore.getState().loadRooms();
   }, [loadProjects]);
 
   // 舰队初始快照: App 挂载拉一次 runs (后台 run 在 GUI 重启后仍可被发现, 检查器页签徽标用)
@@ -67,10 +77,10 @@ export default function App() {
     void useFleetStore.getState().refresh();
   }, []);
 
-  // 切会话清空检查器选中步 (选中 id 是 ChatEntry.id, 跨会话无意义)
+  // 切会话或切群聊清空检查器选中步 (选中 id 是 ChatEntry.id, 跨会话/房间无意义)
   useEffect(() => {
     clearStep();
-  }, [activeSessionId, clearStep]);
+  }, [activeSessionId, activeRoomId, clearStep]);
 
   // ToolCallCard / 后台任务联动 → fleet store panelRequest 递增 → 打开检查器「代理」页签
   const fleetPanelRequest = useFleetStore((s) => s.panelRequest);
@@ -103,7 +113,13 @@ export default function App() {
           <SessionPane />
           {/* 主区: 底色用 --bg */}
           <main className="relative flex min-w-0 flex-1 flex-col bg-bg">
-            {isSwitching ? (
+            {activeRoom ? (
+              <>
+                <RoomStageHead meta={activeRoom} />
+                <RoomTimeline meta={activeRoom} inputBarH={inputBarH} />
+                <RoomInputBar meta={activeRoom} onHeightChange={setInputBarH} />
+              </>
+            ) : isSwitching ? (
               <div className="flex flex-1 items-center justify-center">
                 <ChaosLoader />
               </div>
@@ -117,24 +133,32 @@ export default function App() {
                   </div>
                 )}
                 <Timeline inputBarH={inputBarH} />
+                <InputBar
+                  emptyProject={emptyProject}
+                  onEmptyProjectChange={setEmptyProject}
+                  onHeightChange={setInputBarH}
+                  onOpenPanel={setPanel}
+                />
               </>
             ) : (
-              <EmptyState />
+              <>
+                <EmptyState />
+                <InputBar
+                  emptyProject={emptyProject}
+                  onEmptyProjectChange={setEmptyProject}
+                  onHeightChange={setInputBarH}
+                  onOpenPanel={setPanel}
+                />
+              </>
             )}
-            <InputBar
-              emptyProject={emptyProject}
-              onEmptyProjectChange={setEmptyProject}
-              onHeightChange={setInputBarH}
-              onOpenPanel={setPanel}
-            />
             {/* 扩展 notify 通知条: 挂进主区 (StageHead 下方右上), 不遮输入卡 —
                 详情与合并规则见 NotificationToasts */}
             {notifications.length > 0 && (
               <NotificationToasts notifications={notifications} onDismiss={dismissNotification} />
             )}
           </main>
-          {/* 检查器: 有活动会话才渲染 (无会话时详情/面板都无主体可挂) */}
-          {active && <Inspector />}
+          {/* 检查器: 有活动会话或群聊房间才渲染 */}
+          {(active || activeRoom) && <Inspector />}
 
           {/* 设置视图与 Skill / Package 抽屉挂在内容行里 (absolute inset-0 只铺满标题栏以下):
               挂在 #app-root 上会连标题栏一起盖住 —— 窗口三键和拖拽区随之消失, 设置页里没法最小化 / 关窗 */}

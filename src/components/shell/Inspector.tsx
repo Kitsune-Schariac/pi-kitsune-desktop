@@ -4,6 +4,7 @@ import { useSessionStore } from "../../store/session";
 import { useGitStore } from "../../store/git";
 import { useFleetStore, parseSessionUuid } from "../../store/fleet";
 import { useBridgeStore } from "../../store/bridge";
+import { useRoomsStore } from "../../store/rooms";
 import { useFleetStreamEntries } from "../../hooks/useFleetStreamEntries";
 import { useUiStore, type InspectorTab } from "../../store/ui";
 import { useResizableWidth } from "../../hooks/useResizableWidth";
@@ -26,10 +27,14 @@ export function Inspector() {
   const setInspectorOpen = useUiStore((s) => s.setInspectorOpen);
 
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
-  const cwd = useSessionStore((s) => {
+  const sessionCwd = useSessionStore((s) => {
     const id = s.activeSessionId;
     return id ? s.sessions[id]?.cwd : undefined;
   });
+  const roomCwd = useRoomsStore((s) =>
+    s.activeRoomId ? s.metaById[s.activeRoomId]?.cwd : undefined,
+  );
+  const cwd = roomCwd ?? sessionCwd;
   const callsById = useBridgeStore((s) => s.callsById);
   const bridgeActiveCount = useMemo(
     () => Object.values(callsById).filter((c) => c.status === "running").length,

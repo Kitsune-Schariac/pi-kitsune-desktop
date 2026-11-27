@@ -10,7 +10,7 @@ const LIST_MODE_KEY = "kitsune.listMode";
 
 export type InspectorTab = "overview" | "files" | "git" | "agents";
 export type SessionListMode = "recent" | "projects";
-export type AgentFilter = "all" | AgentKind;
+export type AgentFilter = "all" | "rooms" | AgentKind;
 
 /** 首次读取 paneOpen: 无新键时从旧 kitsune.sidebarCollapsed 迁移 (旧键 1 = 收起), 迁完删旧键 */
 function readPaneOpen(): boolean {

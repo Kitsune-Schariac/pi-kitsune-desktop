@@ -4,9 +4,11 @@ import { listen } from "@tauri-apps/api/event";
 import App from "./App";
 import { useSessionStore } from "./store/session";
 import { useBridgeStore } from "./store/bridge";
+import { useRoomsStore } from "./store/rooms";
 import { applyAccent, useThemeStore } from "./store/theme";
 import type { AgentEventPayload } from "./lib/agent";
 import type { BridgeEvent } from "./lib/bridge";
+import type { RoomEvent } from "./lib/room";
 // 拉丁字形用内置 Inter (可变字重, 接近 SF Pro), 按 unicode-range 分片只加载用到的那片;
 // 中文不打包, 走系统黑体 (苹方 / 微软雅黑 UI), 见 index.css --f-ui
 import "@fontsource-variable/inter";
@@ -30,6 +32,11 @@ listen<{ sessionId: string }>("session_evicted", (e) => {
 // 跨 Agent 召唤 / 桥接事件 (顶层单次注册，防 StrictMode 重复订阅)
 listen<BridgeEvent>("bridge_event", (e) => {
   useBridgeStore.getState().handleEvent(e.payload);
+});
+
+// 多 Agent 群聊元事件 (顶层单次注册；流式正文复用 agent_event 隐藏会话)
+listen<RoomEvent>("room_event", (e) => {
+  useRoomsStore.getState().handleEvent(e.payload);
 });
 
 ReactDOM.createRoot(document.getElementById("root")!).render(

@@ -8,6 +8,7 @@ mod git;
 mod local_path;
 mod models_config;
 mod provider_probe;
+mod rooms;
 mod runtime;
 mod search;
 mod session_fs;
@@ -1063,6 +1064,10 @@ pub fn run() {
             set_session_bridge_enabled,
             bridge::config::read_bridge_config, bridge::config::write_bridge_config,
             bridge::history::read_bridge_history,
+            rooms::orchestrator::create_room, rooms::orchestrator::list_rooms,
+            rooms::orchestrator::get_room_detail, rooms::orchestrator::update_room_meta,
+            rooms::orchestrator::delete_room, rooms::orchestrator::send_room_message,
+            rooms::orchestrator::confirm_room_relay, rooms::orchestrator::stop_room_all,
             get_state, get_available_models, set_model, cycle_model,
             set_thinking_level, cycle_thinking_level, get_available_thinking_levels,
             get_entries, get_session_stats, set_session_name,

@@ -2,6 +2,7 @@ import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { Button, Input } from "./ui";
 import { useProjectsStore, pathEq, type SessionNode, type ProjectNode } from "../store/projects";
 import { useSessionStore, type SessionState } from "../store/session";
+import { useRoomsStore } from "../store/rooms";
 import { useUiStore } from "../store/ui";
 import { normalizeAgentKind, type AgentKind } from "../lib/agent";
 import { AgentBadge } from "./AgentBadge";
@@ -323,6 +324,7 @@ export function ProjectList({
   // 点击会话: 已打开 → 切换; 未打开 → 加载历史
   // openId 对账用 pathEq: pi 返回的 sessionFile 与磁盘扫描路径可能大小写/分隔符不一致
   const handleOpenSession = async (projectPath: string, s: SessionNode) => {
+    useRoomsStore.getState().closeActiveRoom();
     const openId = sessionOrder.find((sid) => pathEq(sessions[sid]?.sessionPath, s.session_path));
     if (openId) {
       // 快路径: 同步切换 + 渲染缓存 entries (即使 detached 也先显示), detached 时后台 reattach
@@ -343,6 +345,7 @@ export function ProjectList({
   };
 
   const handleNewSession = async (projectPath: string, agentKind: AgentKind) => {
+    useRoomsStore.getState().closeActiveRoom();
     setStartingPath(projectPath);
     try {
       await startSession(projectPath, { agentKind });
@@ -417,9 +420,11 @@ export function ProjectList({
         hint={hit.p.display_name}
         isActive={isActive}
         right={right}
-        onOpen={() =>
-          diskHit ? handleOpenSession(diskHit.p.path, diskHit.s) : setActiveSession(openHit!.sid)
-        }
+        onOpen={() => {
+          useRoomsStore.getState().closeActiveRoom();
+          if (diskHit) void handleOpenSession(diskHit.p.path, diskHit.s);
+          else setActiveSession(openHit!.sid);
+        }}
         onDelete={() =>
           diskHit
             ? handleDeleteSession(diskHit.p.path, diskHit.s)
@@ -625,7 +630,10 @@ export function ProjectList({
                 title={openSessionTitle(s)}
                 isActive={sid === activeSessionId}
                 right={s.isStreaming ? "spinner" : s.hasUnread ? "dot" : null}
-                onOpen={() => setActiveSession(sid)}
+                onOpen={() => {
+                  useRoomsStore.getState().closeActiveRoom();
+                  setActiveSession(sid);
+                }}
                 onDelete={() => {
                   stopSession(sid);
                   removeSessionState(sid);

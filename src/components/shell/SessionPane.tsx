@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Database, Loader2, Plus, Search } from "lucide-react";
+import { Database, Loader2, Plus, Search, Trash2, Users } from "lucide-react";
 import { ProjectList } from "../ProjectList";
 import { AgentPickerMenu } from "../AgentPickerMenu";
+import { AgentBadge } from "../AgentBadge";
+import { RoomCreateModal } from "../rooms/RoomCreateModal";
 import { useResizableWidth } from "../../hooks/useResizableWidth";
 import { useSessionStore } from "../../store/session";
+import { useRoomsStore } from "../../store/rooms";
 import { useUiStore, type AgentFilter, type SessionListMode } from "../../store/ui";
 import type { AgentKind } from "../../lib/agent";
 import { Segmented } from "../ui";
@@ -16,6 +19,7 @@ const LIST_MODES: { value: SessionListMode; label: string }[] = [
 
 const AGENT_FILTERS: { value: AgentFilter; label: string }[] = [
   { value: "all", label: "全部" },
+  { value: "rooms", label: "群聊" },
   { value: "pi", label: "PI" },
   { value: "claude", label: "CC" },
   { value: "agy", label: "AGY" },
@@ -33,6 +37,15 @@ export function SessionPane() {
   const agentFilter = useUiStore((s) => s.agentFilter);
   const setAgentFilter = useUiStore((s) => s.setAgentFilter);
   const startSession = useSessionStore((s) => s.startSession);
+  const activeSessionCwd = useSessionStore((s) =>
+    s.activeSessionId ? s.sessions[s.activeSessionId]?.cwd ?? "" : "",
+  );
+  const rooms = useRoomsStore((s) => s.rooms);
+  const activeRoomId = useRoomsStore((s) => s.activeRoomId);
+  const liveByRoom = useRoomsStore((s) => s.liveByRoom);
+  const openRoom = useRoomsStore((s) => s.openRoom);
+  const closeActiveRoom = useRoomsStore((s) => s.closeActiveRoom);
+  const deleteRoom = useRoomsStore((s) => s.deleteRoom);
   const { width, dragging, onDragStart } = useResizableWidth({
     storageKey: "kitsune.sidebarWidth",
     defaultValue: 264,
@@ -41,6 +54,7 @@ export function SessionPane() {
   });
   const [adding, setAdding] = useState(false);
   const [pickerPos, setPickerPos] = useState<{ x: number; y: number } | null>(null);
+  const [roomModalOpen, setRoomModalOpen] = useState(false);
   const [query, setQuery] = useState("");
   const searchRef = useRef<HTMLInputElement>(null);
 
@@ -66,6 +80,7 @@ export function SessionPane() {
       const dir = await open({ directory: true, multiple: false, title: "选择项目目录" });
       if (typeof dir !== "string") return;
       setAdding(true);
+      closeActiveRoom();
       await startSession(dir, { agentKind });
     } catch (e) {
       console.error("添加项目失败", e);
@@ -152,12 +167,102 @@ export function SessionPane() {
           </div>
         </div>
 
-        <div className="flex min-h-0 flex-1 flex-col">
-          <ProjectList searchQuery={query} mode={listMode} />
-          {query.trim() !== "" && listMode === "projects" && (
-            <div className="px-4 py-1 text-meta leading-relaxed text-fg-4">
-              搜索中：会话不按项目分组
-            </div>
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          {/* 多 Agent 群聊区块：全部/群聊筛选下展示，与单聊清晰区分 */}
+          {(agentFilter === "all" || agentFilter === "rooms") && (() => {
+            const q = query.trim().toLowerCase();
+            const filteredRooms = rooms.filter(
+              (r) =>
+                !q ||
+                r.title.toLowerCase().includes(q) ||
+                r.cwd.toLowerCase().includes(q) ||
+                r.members.some((m) => m.alias.toLowerCase().includes(q)),
+            );
+            if (filteredRooms.length === 0 && agentFilter !== "rooms") return null;
+            return (
+              <div
+                className={`px-2 pt-2 ${
+                  agentFilter === "rooms" ? "flex-1 overflow-y-auto" : "max-h-48 shrink-0 overflow-y-auto border-b border-line pb-2"
+                }`}
+              >
+                <div className="flex items-center justify-between px-2 pb-1 text-meta text-fg-4">
+                  <span className="inline-flex items-center gap-1">
+                    <Users className="h-3 w-3" />
+                    多 Agent 群聊 ({filteredRooms.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setRoomModalOpen(true)}
+                    className="rounded px-1 text-meta text-fg-3 hover:bg-hover hover:text-fg"
+                    title="新建多 Agent 群聊"
+                  >
+                    + 新建
+                  </button>
+                </div>
+                {filteredRooms.length === 0 ? (
+                  <div className="px-2 py-4 text-center text-meta text-fg-4">
+                    还没有群聊，点右上角 + 新建
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    {filteredRooms.map((r) => {
+                      const isActive = activeRoomId === r.roomId;
+                      const running = Object.values(liveByRoom[r.roomId] ?? {}).some(
+                        (x) => x.state === "running",
+                      );
+                      return (
+                        <div
+                          key={r.roomId}
+                          onClick={() => void openRoom(r.roomId)}
+                          className={`sess-row group relative flex cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-body transition duration-fast ease-out ${
+                            isActive ? "sel font-medium" : "text-fg-2 hover:bg-hover hover:text-fg"
+                          }`}
+                          title={`${r.title} · ${r.cwd}`}
+                        >
+                          <Users className="h-[14px] w-[14px] shrink-0 text-accent" />
+                          <div className="min-w-0 flex-1 group-hover:pr-6">
+                            <div className="truncate text-body">{r.title}</div>
+                            <div className="mt-1 flex items-center gap-1 overflow-hidden">
+                              {r.members.slice(0, 4).map((m) => (
+                                <AgentBadge key={m.memberId} kind={m.agentKind} size="sm" />
+                              ))}
+                              {r.members.length > 4 && (
+                                <span className="text-meta text-fg-4">+{r.members.length - 4}</span>
+                              )}
+                            </div>
+                          </div>
+                          {running && (
+                            <span className="live-dot shrink-0 group-hover:opacity-0" />
+                          )}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void deleteRoom(r.roomId);
+                            }}
+                            className="absolute right-1 top-1/2 -translate-y-1/2 rounded p-1 text-fg-4 opacity-0 transition duration-fast ease-out hover:text-err group-hover:opacity-100"
+                            title="删除群聊"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {agentFilter !== "rooms" && (
+            <>
+              <ProjectList searchQuery={query} mode={listMode} />
+              {query.trim() !== "" && listMode === "projects" && (
+                <div className="px-4 py-1 text-meta leading-relaxed text-fg-4">
+                  搜索中：会话不按项目分组
+                </div>
+              )}
+            </>
           )}
         </div>
 
@@ -189,7 +294,14 @@ export function SessionPane() {
           y={pickerPos.y}
           title="选择 Agent 并打开目录"
           onPick={(kind) => void handleAddProjectWithAgent(kind)}
+          onCreateRoom={() => setRoomModalOpen(true)}
           onClose={() => setPickerPos(null)}
+        />
+      )}
+      {roomModalOpen && (
+        <RoomCreateModal
+          defaultCwd={activeSessionCwd}
+          onClose={() => setRoomModalOpen(false)}
         />
       )}
     </aside>

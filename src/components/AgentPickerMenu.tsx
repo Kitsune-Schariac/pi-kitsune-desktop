@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check } from "lucide-react";
+import { Check, Users } from "lucide-react";
 import { useAgentsStore } from "../store/agents";
 import { AgentBadge } from "./AgentBadge";
 import type { AgentDescriptor, AgentKind } from "../lib/agent";
@@ -16,12 +16,14 @@ export function AgentPickerMenu({
   y,
   title = "选择 Agent 新建会话",
   onPick,
+  onCreateRoom,
   onClose,
 }: {
   x: number;
   y: number;
   title?: string;
   onPick: (kind: AgentKind) => void;
+  onCreateRoom?: () => void;
   onClose: () => void;
 }) {
   const agents = useAgentsStore((s) => s.agents);
@@ -94,7 +96,7 @@ export function AgentPickerMenu({
   }, [ordered, focusIdx, onClose]);
 
   const menuW = 248;
-  const menuH = 40 + ordered.length * 42;
+  const menuH = 40 + ordered.length * 42 + (onCreateRoom ? 48 : 0);
   const left = Math.max(8, Math.min(x, window.innerWidth - menuW - 8));
   const top = Math.max(8, Math.min(y, window.innerHeight - menuH - 8));
 
@@ -153,6 +155,25 @@ export function AgentPickerMenu({
           );
         })}
       </div>
+      {onCreateRoom && (
+        <div className="mt-1 border-t border-line pt-1">
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              onClose();
+              onCreateRoom();
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-fg-2 transition duration-fast ease-out hover:bg-hover hover:text-fg"
+          >
+            <Users className="h-4 w-4 shrink-0 text-accent" />
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-body font-medium">新建多 Agent 群聊</div>
+              <div className="truncate text-meta text-fg-4">拉多个伙伴同目录并行评审</div>
+            </div>
+          </button>
+        </div>
+      )}
     </div>
   );
 }
