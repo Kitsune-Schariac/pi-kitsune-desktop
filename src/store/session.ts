@@ -151,6 +151,9 @@ export interface SessionState {
   detached: boolean;            // pi 进程已停但 entries 仍在内存 (秒切缓存), 切回走 reattach
   hasUnread: boolean;           // 后台完成任务有新消息, 用户未看 (侧边栏显示点提醒)
   lastEntryMtime: number | null; // jsonl 文件 mtime baseline (mtime 守卫: 没变就不重读 entries)
+  /** 编排隐藏会话（显式召唤 / 自主桥接 / 群聊成员）：不进入单聊侧栏，条目数做有界上限裁剪 */
+  hidden?: boolean;
+  role?: "primary" | "summon" | "bridge" | "room";
 }
 
 interface SessionStore {
@@ -190,6 +193,11 @@ interface SessionStore {
   reattachSession: (sessionId: string, cwd: string, sessionPath: string, agentKind?: AgentKind) => Promise<void>;
   removeSessionState: (sessionId: string) => void;
   markDetached: (sessionId: string) => void;
+  /** 登记编排隐藏会话（复用现有 agent_event 流与 Timeline 渲染，不污染 sessionOrder） */
+  ensureHiddenSession: (
+    sessionId: string,
+    opts: { agentKind: AgentKind; cwd: string; role: "summon" | "bridge" | "room"; label?: string },
+  ) => void;
   handleEvent: (payload: AgentEventPayload) => void;
   // 速度采样 (InputBar 的 1s tick 调): 实时值在模块级累加器里, 不经过 store 状态,
   // 所以用 action 读取而非 selector。返回 null = 无有效数据, 界面显示 —
@@ -219,6 +227,12 @@ interface SessionStore {
 let reattachEpoch = 0;
 // detached 会话 entries 常驻上限, 超限清最久未访问 (防长期使用内存无限增长)
 const ENTRY_CACHE_LIMIT = 20;
+// 隐藏编排会话条目上限：保留最近 200 条避免后台 Worker 长驻内存膨胀
+const HIDDEN_ENTRY_CAP = 200;
+function trimHiddenEntries(s: SessionState, entries: ChatEntry[]): ChatEntry[] {
+  if (!s.hidden || entries.length <= HIDDEN_ENTRY_CAP) return entries;
+  return entries.slice(entries.length - HIDDEN_ENTRY_CAP);
+}
 // 自动重试条目的复用槽位 id: pi 一轮里可能连发多次 auto_retry_start, 固定 id 让它们原地刷新成
 // 一条「重试中 N/M」而不是刷屏。重试彻底失败转成最终错误时会换成 uuid 脱离此槽位, 见 auto_retry_end
 const RETRY_ENTRY_ID = "__auto_retry__";
@@ -422,6 +436,54 @@ export const useSessionStore = create<SessionStore>((set, get) => {
         uiRequests: [],
         promptRequests: [],
         permissionRequests: [],
+      });
+    },
+
+    ensureHiddenSession: (sessionId, opts) => {
+      if (!sessionId) return;
+      if (get().sessions[sessionId]) return;
+      const agentKind = normalizeAgentKind(opts.agentKind);
+      set((state) => {
+        if (state.sessions[sessionId]) return state;
+        return {
+          sessions: {
+            ...state.sessions,
+            [sessionId]: {
+              sessionId,
+              agentKind,
+              capabilities: PI_CAPABILITIES,
+              cwd: opts.cwd,
+              sessionPath: null,
+              sessionName: opts.label ?? null,
+              isStreaming: false,
+              entries: [],
+              currentAssistantId: null,
+              detached: false,
+              lastEntryMtime: null,
+              hasUnread: false,
+              error: null,
+              currentModel: null,
+              thinkingLevel: "medium",
+              availableModels: [],
+              availableThinkingLevels: ["off"],
+              steeringQueue: [],
+              followUpQueue: [],
+              uiRequests: [],
+              promptRequests: [],
+              plan: null,
+              planDismissed: false,
+              permissionRequests: [],
+              permissionMode: null,
+              remoteSessionId: null,
+              contextUsage: null,
+              tokenStats: null,
+              liveCostDetail: null,
+              turnStats: null,
+              hidden: true,
+              role: opts.role,
+            },
+          },
+        };
       });
     },
 
@@ -656,7 +718,7 @@ export const useSessionStore = create<SessionStore>((set, get) => {
               ? candidate
               : crypto.randomUUID();
           patch(sessionId, {
-            entries: [...cur.entries, { id, kind: "message", role: "assistant", text: "", thinking: "" }],
+            entries: trimHiddenEntries(cur, [...cur.entries, { id, kind: "message", role: "assistant", text: "", thinking: "" }]),
             currentAssistantId: id,
           });
           break;
@@ -756,10 +818,10 @@ export const useSessionStore = create<SessionStore>((set, get) => {
             };
           }
           if (event.stopReason === "error") {
-            fields.entries = [...cur.entries, {
+            fields.entries = trimHiddenEntries(cur, [...cur.entries, {
               id: crypto.randomUUID(), kind: "notification", notifyType: "error",
               text: `模型返回错误: ${event.errorMessage || "无详细信息"}`,
-            }];
+            }]);
           }
           patch(sessionId, fields);
           break;
@@ -767,11 +829,11 @@ export const useSessionStore = create<SessionStore>((set, get) => {
         case "tool_start": {
           const cur = get().sessions[sessionId];
           if (!cur) break;
-          patch(sessionId, { entries: [...cur.entries, {
+          patch(sessionId, { entries: trimHiddenEntries(cur, [...cur.entries, {
             id: event.toolCallId, kind: "tool", toolCallId: event.toolCallId,
             toolName: event.toolName, args: event.args, status: "running",
             startedAt: Date.now(),
-          }]});
+          }])});
           break;
         }
         case "tool_end": {
@@ -844,6 +906,9 @@ export const useSessionStore = create<SessionStore>((set, get) => {
             settled.entries = cur.entries.filter((e) => e.id !== RETRY_ENTRY_ID);
           }
           patch(sessionId, settled);
+          if (cur?.hidden) {
+            break;
+          }
           get().loadSessionStats(sessionId);
           if (get().activeSessionId !== sessionId) {
             patch(sessionId, { hasUnread: true });
@@ -947,7 +1012,7 @@ export const useSessionStore = create<SessionStore>((set, get) => {
             const id = event.id || crypto.randomUUID();
             if (s) {
               patch(sessionId, {
-                entries: [...s.entries, { id, kind: "notification", notifyType, text }],
+                entries: trimHiddenEntries(s, [...s.entries, { id, kind: "notification", notifyType, text }]),
               });
             } else {
               set((state) => ({ notifications: [...state.notifications, { id, message: text, notifyType }] }));
@@ -955,7 +1020,7 @@ export const useSessionStore = create<SessionStore>((set, get) => {
           } else {
             if (!s || !raw) break;
             patch(sessionId, {
-              entries: [...s.entries, { id: event.id || crypto.randomUUID(), kind: "notification", notifyType, text: raw }],
+              entries: trimHiddenEntries(s, [...s.entries, { id: event.id || crypto.randomUUID(), kind: "notification", notifyType, text: raw }]),
             });
           }
           break;

@@ -162,19 +162,47 @@ pub fn build_model_list_request(id: u64) -> Value {
     })
 }
 
+#[allow(dead_code)]
 pub fn build_thread_start_request(
     id: u64,
     cwd: &str,
     model: Option<&str>,
     mode: &str,
 ) -> Value {
-    let (approval, sandbox) = mode_to_codex_thread_policy(mode);
+    build_thread_start_request_ext(id, cwd, model, mode, false, false, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_thread_start_request_ext(
+    id: u64,
+    cwd: &str,
+    model: Option<&str>,
+    mode: &str,
+    ephemeral: bool,
+    readonly_never: bool,
+    developer_instructions: Option<&str>,
+    dynamic_tools: Option<&[Value]>,
+) -> Value {
+    let (approval, sandbox) = if readonly_never {
+        ("never", "read-only")
+    } else {
+        mode_to_codex_thread_policy(mode)
+    };
     let mut params = serde_json::Map::new();
     params.insert("cwd".into(), json!(cwd));
     params.insert("approvalPolicy".into(), json!(approval));
     params.insert("sandbox".into(), json!(sandbox));
+    if ephemeral {
+        params.insert("ephemeral".into(), json!(true));
+    }
     if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
         params.insert("model".into(), json!(m));
+    }
+    if let Some(instr) = developer_instructions.filter(|s| !s.trim().is_empty()) {
+        params.insert("developerInstructions".into(), json!(instr));
+    }
+    if let Some(tools) = dynamic_tools.filter(|t| !t.is_empty()) {
+        params.insert("dynamicTools".into(), Value::Array(tools.to_vec()));
     }
     json!({
         "jsonrpc": "2.0",
@@ -276,7 +304,7 @@ pub fn build_thread_set_name_request(id: u64, thread_id: &str, name: &str) -> Va
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn build_turn_start_request(
     id: u64,
     thread_id: &str,
@@ -287,7 +315,32 @@ pub fn build_turn_start_request(
     effort: Option<&str>,
     mode: &str,
 ) -> Value {
-    let (approval, sandbox_policy) = mode_to_codex_turn_policy(mode, cwd);
+    build_turn_start_request_ext(id, thread_id, message, images, cwd, model, effort, mode, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_turn_start_request_ext(
+    id: u64,
+    thread_id: &str,
+    message: &str,
+    images: Option<&[Value]>,
+    cwd: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    mode: &str,
+    readonly_never: bool,
+) -> Value {
+    let (approval, sandbox_policy) = if readonly_never {
+        (
+            "never",
+            json!({
+                "type": "readOnly",
+                "networkAccess": false,
+            }),
+        )
+    } else {
+        mode_to_codex_turn_policy(mode, cwd)
+    };
     let mut params = serde_json::Map::new();
     params.insert("threadId".into(), json!(thread_id));
     params.insert("input".into(), Value::Array(build_user_input(message, images)));

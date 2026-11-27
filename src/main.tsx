@@ -3,8 +3,10 @@ import ReactDOM from "react-dom/client";
 import { listen } from "@tauri-apps/api/event";
 import App from "./App";
 import { useSessionStore } from "./store/session";
+import { useBridgeStore } from "./store/bridge";
 import { applyAccent, useThemeStore } from "./store/theme";
 import type { AgentEventPayload } from "./lib/agent";
+import type { BridgeEvent } from "./lib/bridge";
 // 拉丁字形用内置 Inter (可变字重, 接近 SF Pro), 按 unicode-range 分片只加载用到的那片;
 // 中文不打包, 走系统黑体 (苹方 / 微软雅黑 UI), 见 index.css --f-ui
 import "@fontsource-variable/inter";
@@ -23,6 +25,11 @@ listen<AgentEventPayload>("agent_event", (e) => {
 // Rust 侧 LRU 淘汰子进程时 emit: 标记 detached (entries 保留), 切回走 reattach 秒切
 listen<{ sessionId: string }>("session_evicted", (e) => {
   useSessionStore.getState().markDetached(e.payload.sessionId);
+});
+
+// 跨 Agent 召唤 / 桥接事件 (顶层单次注册，防 StrictMode 重复订阅)
+listen<BridgeEvent>("bridge_event", (e) => {
+  useBridgeStore.getState().handleEvent(e.payload);
 });
 
 ReactDOM.createRoot(document.getElementById("root")!).render(

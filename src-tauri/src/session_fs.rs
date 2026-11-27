@@ -312,14 +312,26 @@ pub fn list_projects_and_sessions() -> Result<Vec<ProjectInfo>, String> {
         entry.sessions.push(sess);
     }
 
+    let registry = crate::runtime::registry::global_registry();
     let mut projects: Vec<ProjectInfo> = by_key.into_values().collect();
     for p in &mut projects {
+        // 过滤已登记的 Kitsune 编排会话（群聊成员 / 桥接 Worker），防止刷爆常规单聊侧栏
+        p.sessions.retain(|s| {
+            registry
+                .matches_native_session(
+                    s.agent_kind,
+                    Some(&s.session_id),
+                    Some(&s.session_path),
+                )
+                .is_none()
+        });
         p.sessions.sort_by(|a, b| {
             b.mtime_ms
                 .unwrap_or_else(|| parse_file_ts_ms(&b.timestamp).unwrap_or(0))
                 .cmp(&a.mtime_ms.unwrap_or_else(|| parse_file_ts_ms(&a.timestamp).unwrap_or(0)))
         });
     }
+    projects.retain(|p| !p.sessions.is_empty());
     projects.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(projects)
 }

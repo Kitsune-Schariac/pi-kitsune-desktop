@@ -1,9 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown } from "lucide-react";
 import { useSessionStore } from "../../store/session";
+import { useAgentsStore } from "../../store/agents";
+import { useBridgeStore } from "../../store/bridge";
 import { useUiStore } from "../../store/ui";
+import { AGENT_META, type AgentKind } from "../../lib/agent";
 import { buildTimeline } from "../../lib/timeline";
 import { TurnView } from "./TurnView";
+import { BridgeCallCard } from "../bridge/BridgeCallCard";
 
 /**
  * 会话区 (对话形式, 主区): entries → 轮 → 用户气泡 + AI 块 (回复 / 步骤卡片 / 通知)。
@@ -27,6 +31,48 @@ export function Timeline({ inputBarH = 0 }: { inputBarH?: number }) {
     return a && a.isStreaming ? a.currentAssistantId : null;
   });
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
+  const activeAgentKind = useSessionStore((s) =>
+    s.activeSessionId ? s.sessions[s.activeSessionId]?.agentKind ?? "pi" : "pi",
+  );
+  const agents = useAgentsStore((s) => s.agents);
+  const summonPartners = useMemo(
+    () => agents.filter((a) => a.available && a.kind !== activeAgentKind),
+    [agents, activeAgentKind],
+  );
+  const summonOrder = useBridgeStore((s) =>
+    activeSessionId ? s.orderByOwner[activeSessionId] : undefined,
+  );
+  const callsById = useBridgeStore((s) => s.callsById);
+  const summonCalls = useMemo(() => {
+    if (!summonOrder || summonOrder.length === 0) return [];
+    return summonOrder
+      .map((id) => callsById[id])
+      .filter((c): c is NonNullable<typeof c> => Boolean(c && c.kind === "summon" && !c.dismissed));
+  }, [summonOrder, callsById]);
+
+  const handleSummonReply = useCallback(
+    (targetKind: AgentKind, replyText: string) => {
+      if (!activeSessionId) return;
+      const callerLabel = AGENT_META[activeAgentKind]?.label ?? activeAgentKind;
+      const excerpt =
+        replyText.length > 6000 ? `${replyText.slice(0, 6000)}\n...(已截断)` : replyText;
+      const prompt = [
+        `以下是主会话中 ${callerLabel} 给出的回复，请以只读视角独立审查它的正确性、潜在边界问题与遗漏风险，并给出简洁可执行的第二意见：`,
+        "",
+        excerpt,
+      ].join("\n");
+      void useBridgeStore
+        .getState()
+        .summonAgent(activeSessionId, targetKind, prompt)
+        .catch((e) => {
+          useSessionStore
+            .getState()
+            .notify(`召唤 ${AGENT_META[targetKind]?.label ?? targetKind} 失败: ${String(e)}`, "error");
+        });
+    },
+    [activeSessionId, activeAgentKind],
+  );
+
   const selectedId = useUiStore((s) => s.selectedStepId);
   const locateStepSeq = useUiStore((s) => s.locateStepSeq);
 
@@ -201,7 +247,7 @@ export function Timeline({ inputBarH = 0 }: { inputBarH?: number }) {
         // 滚动过程中消息可平滑滑入卡片后方, 不会被提前截断
         style={{ paddingBottom: inputBarH + 40 }}
       >
-        {entries.length === 0 ? (
+        {entries.length === 0 && summonCalls.length === 0 ? (
           <div className="py-20 text-center text-body text-fg-4">输入消息开始对话</div>
         ) : (
           <div
@@ -221,8 +267,17 @@ export function Timeline({ inputBarH = 0 }: { inputBarH?: number }) {
                 streamingReplyId={streamingReplyId}
                 selectedId={selectedId}
                 revealSeq={locateStepSeq}
+                summonPartners={summonPartners}
+                onSummonReply={handleSummonReply}
               />
             ))}
+            {summonCalls.length > 0 && (
+              <div className="mt-6 space-y-3" aria-label="跨 Agent 显式召唤卡片">
+                {summonCalls.map((call) => (
+                  <BridgeCallCard key={call.callId} call={call} />
+                ))}
+              </div>
+            )}
             {/* 滚动锚点: 自动跟随的 scrollIntoView 目标 */}
             <div ref={endRef} />
           </div>

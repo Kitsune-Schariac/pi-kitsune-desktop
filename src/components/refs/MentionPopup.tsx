@@ -4,8 +4,10 @@
 
 import { useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { FileText, Sparkles, Loader2, AlertCircle, X } from "lucide-react";
+import { FileText, Sparkles, Loader2, AlertCircle, X, Lock } from "lucide-react";
 import type { PathRef } from "../../lib/refs";
+import type { AgentDescriptor, AgentKind } from "../../lib/agent";
+import { AgentBadge } from "../AgentBadge";
 
 interface FileEntry {
   name: string;
@@ -20,14 +22,15 @@ interface SkillInfo {
   path: string;
 }
 
-/** 扁平候选: file 在前 skill 在后, 组内按匹配分排序 */
+/** 扁平候选: partner(可选) → file → skill, 组内按匹配分排序 */
 export interface MentionCandidate {
-  kind: "file" | "skill";
+  kind: "partner" | "file" | "skill";
   title: string;
   path: string;
-  /** 副标题: 文件=所在目录, 技能=描述 */
+  /** 副标题: 伙伴=只读召唤提示, 文件=所在目录, 技能=描述 */
   sub: string;
   meta?: { size?: number };
+  agentKind?: AgentKind;
 }
 
 export interface MentionPopupHandle {
@@ -55,9 +58,35 @@ function score(title: string, path: string, query: string): number {
   return -1;
 }
 
-export function filterMentionCandidates(files: FileEntry[], skills: SkillInfo[], root: string, query: string): MentionCandidate[] {
+export function filterMentionCandidates(
+  files: FileEntry[],
+  skills: SkillInfo[],
+  root: string,
+  query: string,
+  partners: AgentDescriptor[] = [],
+): MentionCandidate[] {
   const q = query.trim().toLowerCase();
   const out: MentionCandidate[] = [];
+  // 伙伴分组：仅在有可用外部伙伴时展示，支持按 kind / badge / label 过滤
+  for (const p of partners) {
+    if (!p.available) continue;
+    if (
+      !q ||
+      p.kind.toLowerCase().includes(q) ||
+      p.label.toLowerCase().includes(q) ||
+      p.badge.toLowerCase().includes(q) ||
+      "伙伴".includes(q) ||
+      "agent".includes(q)
+    ) {
+      out.push({
+        kind: "partner",
+        title: p.label,
+        path: `partner:${p.kind}`,
+        sub: `只读召唤 ${p.label}（第二意见，不修改文件）`,
+        agentKind: p.kind,
+      });
+    }
+  }
   if (q) {
     const fileHits: { c: MentionCandidate; s: number }[] = [];
     for (const f of files) {
@@ -102,10 +131,12 @@ function relDir(path: string, root: string): string {
 /** 文件列表按 root 缓存: cwd 切换失效重扫, 同项目重复打开 @ 不重复扫描大项目 */
 let fileCache: { root: string; files: FileEntry[] } | null = null;
 
-export function MentionPopup({ root, query, onPick, onClose, ref }: {
+export function MentionPopup({ root, query, partners = [], onPick, onPickPartner, onClose, ref }: {
   root: string;
   query: string;
+  partners?: AgentDescriptor[];
   onPick: (r: PathRef) => void;
+  onPickPartner?: (kind: AgentKind) => void;
   onClose: () => void;
   ref?: React.Ref<MentionPopupHandle>;
 }) {
@@ -184,19 +215,30 @@ export function MentionPopup({ root, query, onPick, onClose, ref }: {
   // 直接展示全量过滤结果, 搜索返回后无缝切换 (避免每次击键都闪 spinner)
   const loading = skills === null || (files === null && !(query.trim() && searchResults));
   const candidates = useMemo(
-    () => filterMentionCandidates(query.trim() && searchResults ? searchResults : files ?? [], skills ?? [], root, query),
-    [files, skills, root, query, searchResults]
+    () =>
+      filterMentionCandidates(
+        query.trim() && searchResults ? searchResults : files ?? [],
+        skills ?? [],
+        root,
+        query,
+        partners,
+      ),
+    [files, skills, root, query, searchResults, partners],
   );
 
   // 过滤词/数据变化后选中索引与滚动位置回到顶部, 避免高亮项落到不可见处
   useEffect(() => {
     setActive(0);
     if (listRef.current) listRef.current.scrollTop = 0;
-  }, [query, files, skills, root, searchResults]);
+  }, [query, files, skills, root, searchResults, partners]);
 
   const safeActive = candidates.length > 0 ? Math.min(active, candidates.length - 1) : 0;
 
   const pick = (c: MentionCandidate) => {
+    if (c.kind === "partner" && c.agentKind) {
+      onPickPartner?.(c.agentKind);
+      return;
+    }
     onPick(c.kind === "file"
       ? { kind: "file", title: c.title, path: c.path, meta: c.meta }
       : { kind: "skill", title: c.title, path: c.path });
@@ -217,9 +259,11 @@ export function MentionPopup({ root, query, onPick, onClose, ref }: {
     },
   }), [candidates, safeActive, pick]);
 
-  // 分组渲染: 文件在前技能在后 (filterMentionCandidates 已按此序输出), 组间插标题
+  // 分组渲染: 伙伴 → 文件 → 技能, 组间插标题
+  const firstPartner = candidates.findIndex((c) => c.kind === "partner");
+  const firstFile = candidates.findIndex((c) => c.kind === "file");
   const firstSkill = candidates.findIndex((c) => c.kind === "skill");
-  const fileCount = firstSkill === -1 ? candidates.length : firstSkill;
+  const fileCount = candidates.filter((c) => c.kind === "file").length;
 
   // 键盘 ↑↓ 切换后将高亮项滚入列表可视区 (只滚动自身容器, 不牵连外层布局)
   useEffect(() => {
@@ -234,19 +278,26 @@ export function MentionPopup({ root, query, onPick, onClose, ref }: {
     if (!item) return;
     const cRect = container.getBoundingClientRect();
     const iRect = item.getBoundingClientRect();
-    const topTarget = safeActive === firstSkill ? (rowRefs.current[safeActive] ?? item) : item;
+    const topTarget =
+      safeActive === firstFile || safeActive === firstSkill
+        ? (rowRefs.current[safeActive] ?? item)
+        : item;
     const topEdge = topTarget.getBoundingClientRect().top;
     if (topEdge < cRect.top) {
       container.scrollTop -= cRect.top - topEdge;
     } else if (iRect.bottom > cRect.bottom) {
       container.scrollTop += iRect.bottom - cRect.bottom;
     }
-  }, [safeActive, navSeq, candidates.length, firstSkill]);
+  }, [safeActive, navSeq, candidates.length, firstFile, firstSkill]);
 
   return (
     <div className="popover absolute bottom-full left-0 z-50 mb-2 w-[460px] p-1 view-in-soft">
       <div className="flex items-center justify-between px-2 pb-1">
-        <span className="text-meta text-fg-4">引用文件或技能 · ↑↓ 选择, Enter 确认</span>
+        <span className="text-meta text-fg-4">
+          {partners.some((p) => p.available)
+            ? "召唤伙伴 / 引用文件或技能 · ↑↓ 选择, Enter 确认"
+            : "引用文件或技能 · ↑↓ 选择, Enter 确认"}
+        </span>
         <button
           onClick={onClose}
           className="rounded-sm p-1 text-fg-4 transition duration-fast ease-out hover:bg-hover hover:text-fg-2"
@@ -271,20 +322,29 @@ export function MentionPopup({ root, query, onPick, onClose, ref }: {
         <div ref={listRef} className="max-h-72 overflow-auto">
           {candidates.length === 0 ? (
             <div className="flex h-28 items-center justify-center text-meta text-fg-4">
-              {!root ? "无项目可扫描, 请先在上方选择项目" : "没有匹配的文件或技能"}
+              {!root ? "无项目可扫描, 请先在上方选择项目" : "没有匹配的伙伴、文件或技能"}
             </div>
           ) : (
             candidates.map((c, i) => {
+              const isPartner = c.kind === "partner";
               const isFile = c.kind === "file";
               const sel = i === safeActive;
+              const groupLabel =
+                i === firstPartner
+                  ? "伙伴 · 只读召唤"
+                  : i === firstFile
+                    ? `文件 · ${fileCount}`
+                    : i === firstSkill
+                      ? "技能"
+                      : null;
               return (
                 <div
                   key={`${c.kind}:${c.path}`}
                   ref={(el) => { rowRefs.current[i] = el; }}
                 >
-                  {(i === 0 || i === firstSkill) && (
+                  {groupLabel && (
                     <div className="px-2 pb-1 pt-2 text-meta font-medium text-fg-4">
-                      {isFile ? `文件 · ${fileCount}` : "技能"}
+                      {groupLabel}
                     </div>
                   )}
                   <button
@@ -299,9 +359,11 @@ export function MentionPopup({ root, query, onPick, onClose, ref }: {
                     className={`flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-meta transition duration-fast ease-out ${
                       sel ? "bg-accent-soft" : "hover:bg-hover"
                     }`}
-                    title={c.path}
+                    title={c.sub}
                   >
-                    {isFile ? (
+                    {isPartner && c.agentKind ? (
+                      <AgentBadge kind={c.agentKind} size="sm" />
+                    ) : isFile ? (
                       <FileText className="h-4 w-4 shrink-0 text-fg-4" />
                     ) : (
                       <Sparkles className="h-4 w-4 shrink-0 text-accent" />
@@ -312,6 +374,12 @@ export function MentionPopup({ root, query, onPick, onClose, ref }: {
                       </span>
                       <span className="block truncate text-meta text-fg-4">{c.sub}</span>
                     </span>
+                    {isPartner && (
+                      <span className="inline-flex shrink-0 items-center gap-1 rounded bg-fg/[0.05] px-1.5 py-0.5 text-[10px] text-fg-3">
+                        <Lock className="h-2.5 w-2.5" />
+                        只读
+                      </span>
+                    )}
                   </button>
                 </div>
               );

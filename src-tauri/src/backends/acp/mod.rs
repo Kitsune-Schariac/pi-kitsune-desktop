@@ -14,14 +14,15 @@ pub mod protocol;
 use crate::backends::plan::{PlanSnapshot, PlanTracker};
 use crate::backends::process::{build_cli_command, kill_process_tree, strip_newline};
 use crate::backends::{
-    AgentKind, MessageUsage, NotifyLevel, PermissionOption, UnifiedEvent, UserPromptResponse,
+    AgentKind, MessageUsage, NotifyLevel, PermissionOption, SpawnOptions, UnifiedEvent,
+    UserPromptResponse,
 };
+use crate::runtime::event_hub::EventSink;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{oneshot, Mutex};
@@ -156,8 +157,7 @@ impl AcpLaunchSpec {
 }
 
 pub struct AcpBackend {
-    app: AppHandle,
-    session_id: String,
+    sink: EventSink,
     acp_session_id: String,
     session_path: Option<String>,
     config: Arc<Mutex<protocol::AcpSessionConfig>>,
@@ -201,11 +201,11 @@ fn extract_prompt_usage(result: &Value) -> Option<MessageUsage> {
 
 impl AcpBackend {
     pub async fn spawn(
-        app: AppHandle,
-        session_id: String,
+        sink: EventSink,
         cwd: String,
         spec: AcpLaunchSpec,
         resume_session_id: Option<String>,
+        opts: SpawnOptions,
     ) -> Result<Self, String> {
         let arg_refs: Vec<&str> = spec.args.iter().map(String::as_str).collect();
         let mut cmd = build_cli_command(&spec.program, &arg_refs);
@@ -252,8 +252,9 @@ impl AcpBackend {
         let replay_buffer: Arc<Mutex<Option<Vec<Value>>>> = Arc::new(Mutex::new(None));
         let replay_for_reader = replay_buffer.clone();
 
-        let app_for_reader = app.clone();
-        let sid_for_reader = session_id.clone();
+        let sink_for_reader = sink.clone();
+        let stdin_for_reader = stdin.clone();
+        let auto_allow_bridge_mcp = opts.acp_auto_allow_bridge_mcp;
         let kind = spec.kind;
         let kind_label = kind.label().to_string();
 
@@ -265,14 +266,10 @@ impl AcpBackend {
                 buf.clear();
                 match reader.read_until(b'\n', &mut buf).await {
                     Ok(0) => {
-                        let ev = UnifiedEvent::ProcessExit {
+                        sink_for_reader.emit(UnifiedEvent::ProcessExit {
                             agent_kind: kind,
                             message: format!("{kind_label} (ACP) 进程已退出"),
-                        };
-                        let _ = app_for_reader.emit(
-                            "agent_event",
-                            json!({ "sessionId": sid_for_reader, "event": ev }),
-                        );
+                        });
                         break;
                     }
                     Ok(_) => {
@@ -308,6 +305,24 @@ impl AcpBackend {
                                     req_key.clone(),
                                     &params,
                                 );
+                                // Stage 1 A1 实测：开启 auto_allow_bridge_mcp 时自动放行 kitsune_bridge MCP 工具，避免刷屏弹窗
+                                if auto_allow_bridge_mcp
+                                    && payload.tool_name.starts_with("mcp_kitsune_bridge_")
+                                {
+                                    let resp = protocol::build_permission_response(
+                                        id_val.clone(),
+                                        true,
+                                        None,
+                                        &payload.options,
+                                    );
+                                    if let Ok(text) = serde_json::to_string(&resp) {
+                                        let mut s = stdin_for_reader.lock().await;
+                                        let _ = s.write_all(text.as_bytes()).await;
+                                        let _ = s.write_all(b"\n").await;
+                                        let _ = s.flush().await;
+                                    }
+                                    continue;
+                                }
                                 perms_for_reader.lock().await.insert(
                                     req_key,
                                     PendingAcpPermission {
@@ -315,13 +330,8 @@ impl AcpBackend {
                                         options: payload.options.clone(),
                                     },
                                 );
-                                let _ = app_for_reader.emit(
-                                    "agent_event",
-                                    json!({
-                                        "sessionId": sid_for_reader,
-                                        "event": UnifiedEvent::PermissionRequest { request: payload }
-                                    }),
-                                );
+                                sink_for_reader
+                                    .emit(UnifiedEvent::PermissionRequest { request: payload });
                             }
                             // 2b. 预留: Agent 反向结构化提问请求 (`session/request_user_input` / `session/elicit`)
                             (
@@ -343,13 +353,8 @@ impl AcpBackend {
                                         .lock()
                                         .await
                                         .insert(req_key, id_val.clone());
-                                    let _ = app_for_reader.emit(
-                                        "agent_event",
-                                        json!({
-                                            "sessionId": sid_for_reader,
-                                            "event": UnifiedEvent::UserPrompt { request: prompt_req }
-                                        }),
-                                    );
+                                    sink_for_reader
+                                        .emit(UnifiedEvent::UserPrompt { request: prompt_req });
                                 }
                             }
                             // 3. Notification: session/update → 同步配置/用量快照并按是否处于回放期分流
@@ -382,17 +387,15 @@ impl AcpBackend {
                                                 config_for_reader.lock().await.current_mode_id =
                                                     Some(mode_id.to_string());
                                                 if replay_for_reader.lock().await.is_none() {
-                                                    let _ = app_for_reader.emit(
-                                                        "agent_event",
-                                                        json!({
-                                                            "sessionId": sid_for_reader,
-                                                            "event": UnifiedEvent::SessionMeta {
-                                                                session_path: None,
-                                                                remote_session_id: None,
-                                                                model: None,
-                                                                permission_mode: Some(mode_id.to_string()),
-                                                            }
-                                                        }),
+                                                    sink_for_reader.emit(
+                                                        UnifiedEvent::SessionMeta {
+                                                            session_path: None,
+                                                            remote_session_id: None,
+                                                            model: None,
+                                                            permission_mode: Some(
+                                                                mode_id.to_string(),
+                                                            ),
+                                                        },
                                                     );
                                                 }
                                             }
@@ -426,18 +429,10 @@ impl AcpBackend {
                                                 .ingest_tool_end(tool_call_id, result),
                                             _ => None,
                                         };
-                                        let _ = app_for_reader.emit(
-                                            "agent_event",
-                                            json!({ "sessionId": sid_for_reader, "event": ev }),
-                                        );
+                                        sink_for_reader.emit(ev);
                                         if let Some(plan) = extra_plan {
-                                            let _ = app_for_reader.emit(
-                                                "agent_event",
-                                                json!({
-                                                    "sessionId": sid_for_reader,
-                                                    "event": UnifiedEvent::PlanUpdate { plan }
-                                                }),
-                                            );
+                                            sink_for_reader
+                                                .emit(UnifiedEvent::PlanUpdate { plan });
                                         }
                                     }
                                 }
@@ -483,8 +478,7 @@ impl AcpBackend {
 
         let id_counter = Arc::new(AtomicU64::new(1));
         let mut backend = Self {
-            app,
-            session_id,
+            sink,
             acp_session_id: String::new(),
             session_path: None,
             config,
@@ -532,7 +526,12 @@ impl AcpBackend {
             let lid = backend.next_id();
             let load_res = backend
                 .send_rpc_wait(
-                    protocol::build_session_load_request(lid, &rid, &cwd),
+                    protocol::build_session_load_request_with_mcp(
+                        lid,
+                        &rid,
+                        &cwd,
+                        &opts.acp_mcp_servers,
+                    ),
                     lid,
                     ACP_SESSION_TIMEOUT_SECS,
                 )
@@ -556,12 +555,16 @@ impl AcpBackend {
                     (rid, cfg, entries, plan)
                 }
                 _ => {
-                    let (sid, cfg) = backend.create_new_acp_session(&cwd).await?;
+                    let (sid, cfg) = backend
+                        .create_new_acp_session(&cwd, &opts.acp_mcp_servers)
+                        .await?;
                     (sid, cfg, Vec::new(), None)
                 }
             }
         } else {
-            let (sid, cfg) = backend.create_new_acp_session(&cwd).await?;
+            let (sid, cfg) = backend
+                .create_new_acp_session(&cwd, &opts.acp_mcp_servers)
+                .await?;
             (sid, cfg, Vec::new(), None)
         };
         backend.acp_session_id = acp_sid.clone();
@@ -572,20 +575,18 @@ impl AcpBackend {
         let meta_mode = parsed_cfg.current_mode_id.clone();
         *backend.config.lock().await = parsed_cfg;
 
-        let _ = backend.app.emit(
-            "agent_event",
-            json!({
-                "sessionId": backend.session_id,
-                "event": UnifiedEvent::SessionMeta {
-                    session_path: backend.session_path.clone(),
-                    remote_session_id: Some(acp_sid),
-                    model: meta_model,
-                    permission_mode: meta_mode,
-                }
-            }),
-        );
+        backend.sink.emit(UnifiedEvent::SessionMeta {
+            session_path: backend.session_path.clone(),
+            remote_session_id: Some(acp_sid),
+            model: meta_model,
+            permission_mode: meta_mode,
+        });
 
         Ok(backend)
+    }
+
+    pub fn acp_session_id(&self) -> &str {
+        &self.acp_session_id
     }
 
     async fn stderr_summary(&self) -> String {
@@ -601,11 +602,12 @@ impl AcpBackend {
     async fn create_new_acp_session(
         &mut self,
         cwd: &str,
+        mcp_servers: &[Value],
     ) -> Result<(String, protocol::AcpSessionConfig), String> {
         let sid_req = self.next_id();
         let resp = match self
             .send_rpc_wait(
-                protocol::build_session_new_request(sid_req, cwd),
+                protocol::build_session_new_request_with_mcp(sid_req, cwd, mcp_servers),
                 sid_req,
                 ACP_SESSION_TIMEOUT_SECS,
             )
@@ -695,17 +697,9 @@ impl AcpBackend {
         self.pending.lock().await.insert(req_id, tx);
 
         // 先行通知前端进入流式气泡占位
-        let _ = self.app.emit(
-            "agent_event",
-            json!({ "sessionId": self.session_id, "event": UnifiedEvent::TurnStart }),
-        );
-        let _ = self.app.emit(
-            "agent_event",
-            json!({
-                "sessionId": self.session_id,
-                "event": UnifiedEvent::AssistantStart { message_id: None }
-            }),
-        );
+        self.sink.emit(UnifiedEvent::TurnStart);
+        self.sink
+            .emit(UnifiedEvent::AssistantStart { message_id: None });
 
         let frame = protocol::build_session_prompt_request(
             req_id,
@@ -715,16 +709,12 @@ impl AcpBackend {
         );
         if let Err(e) = self.write_frame(&frame).await {
             self.pending.lock().await.remove(&req_id);
-            let _ = self.app.emit(
-                "agent_event",
-                json!({ "sessionId": self.session_id, "event": UnifiedEvent::TurnSettled }),
-            );
+            self.sink.emit(UnifiedEvent::TurnSettled);
             return Err(e);
         }
         self.stats.lock().await.user_messages += 1;
 
-        let app = self.app.clone();
-        let sid = self.session_id.clone();
+        let sink = self.sink.clone();
         let stats_for_task = self.stats.clone();
         tokio::spawn(async move {
             let mut usage = None;
@@ -738,18 +728,12 @@ impl AcpBackend {
                             .and_then(|v| v.as_str())
                             .unwrap_or("ACP 执行失败");
                         error_message = Some(msg.to_string());
-                        let _ = app.emit(
-                            "agent_event",
-                            json!({
-                                "sessionId": sid,
-                                "event": UnifiedEvent::Notice {
-                                    id: None,
-                                    notify_type: NotifyLevel::Error,
-                                    message: msg.to_string(),
-                                    from_extension: false,
-                                }
-                            }),
-                        );
+                        sink.emit(UnifiedEvent::Notice {
+                            id: None,
+                            notify_type: NotifyLevel::Error,
+                            message: msg.to_string(),
+                            from_extension: false,
+                        });
                     } else if let Some(result) = resp.get("result") {
                         usage = extract_prompt_usage(result);
                         if let Some(ref u) = usage {
@@ -763,18 +747,12 @@ impl AcpBackend {
                 }
                 Err(_) => {}
             }
-            let _ = app.emit(
-                "agent_event",
-                json!({ "sessionId": sid, "event": UnifiedEvent::AssistantEnd {
-                    usage,
-                    stop_reason,
-                    error_message,
-                }}),
-            );
-            let _ = app.emit(
-                "agent_event",
-                json!({ "sessionId": sid, "event": UnifiedEvent::TurnSettled }),
-            );
+            sink.emit(UnifiedEvent::AssistantEnd {
+                usage,
+                stop_reason,
+                error_message,
+            });
+            sink.emit(UnifiedEvent::TurnSettled);
         });
 
         Ok(json!({ "disposition": "started" }))

@@ -10,14 +10,16 @@ pub mod translate;
 
 use crate::backends::process::{build_cli_command, kill_process_tree, strip_newline};
 use crate::backends::prompt::build_claude_ask_user_control_payload;
-use crate::backends::{AgentKind, MessageUsage, UnifiedEvent, UserPromptResponse};
+use crate::backends::{
+    AccessMode, AgentKind, MessageUsage, SpawnOptions, UnifiedEvent, UserPromptResponse,
+};
+use crate::runtime::event_hub::EventSink;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{oneshot, Mutex};
@@ -328,24 +330,31 @@ pub struct ClaudeBackend {
 }
 
 impl ClaudeBackend {
+    #[allow(clippy::too_many_arguments)]
     pub async fn spawn(
-        app: AppHandle,
-        session_id: String,
+        sink: EventSink,
         cwd: String,
         model: Option<String>,
         permission_mode: Option<String>,
         resume_session_id: Option<String>,
         session_path: Option<String>,
         cli_override: Option<String>,
+        opts: SpawnOptions,
     ) -> Result<Self, String> {
-        let mode = permission_mode
-            .filter(|m| CLAUDE_PERMISSION_MODES.contains(&m.as_str()))
-            .unwrap_or_else(|| "auto".to_string());
+        let is_hard_readonly = opts.ephemeral && opts.access_mode == AccessMode::ReadOnly;
+        let mode = if is_hard_readonly {
+            "dontAsk".to_string()
+        } else {
+            permission_mode
+                .filter(|m| CLAUDE_PERMISSION_MODES.contains(&m.as_str()))
+                .unwrap_or_else(|| "auto".to_string())
+        };
         let program = cli_override
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("claude");
 
+        let prompt_target = if is_hard_readonly { "none" } else { "host" };
         let mut cmd = build_cli_command(
             program,
             &[
@@ -357,11 +366,44 @@ impl ClaudeBackend {
                 "--include-partial-messages",
                 "--verbose",
                 "--permission-prompts",
-                "host",
+                prompt_target,
                 "--permission-mode",
                 &mode,
             ],
         );
+        if is_hard_readonly {
+            // Stage 1 C1 实测通过：限制仅 Read/Grep/Glob、剥离用户 MCP、cwd 路径隔离、不落历史
+            cmd.args([
+                "--restricted",
+                "--tools",
+                "Read,Grep,Glob",
+                "--strict-mcp-config",
+                "--no-session-persistence",
+            ]);
+            if let Some(budget) = opts.claude_max_budget_usd.filter(|b| *b > 0.0) {
+                cmd.arg("--max-budget-usd").arg(format!("{budget:.2}"));
+            }
+        } else {
+            if opts.ephemeral {
+                cmd.arg("--no-session-persistence");
+            }
+            if let Some(ref mcp_cfg) = opts.claude_mcp_config_path {
+                // 严禁加 --strict-mcp-config，与用户既有 MCP 合并
+                cmd.arg("--mcp-config").arg(mcp_cfg);
+            }
+            if let Some(ref allowed) = opts.claude_allowed_tools {
+                cmd.arg("--allowedTools").arg(allowed);
+            }
+            if let Some(ref hint_file) = opts.claude_append_system_prompt_file {
+                cmd.arg("--append-system-prompt-file").arg(hint_file);
+            }
+            if let Some(ref url) = opts.bridge_url {
+                cmd.env("KITSUNE_BRIDGE_URL", url);
+            }
+            if let Some(ref tok) = opts.instance_token {
+                cmd.env("KITSUNE_INSTANCE_TOKEN", tok);
+            }
+        }
         if let Some(m) = model.as_deref().filter(|s| !s.is_empty()) {
             cmd.arg("--model").arg(m);
         }
@@ -418,10 +460,7 @@ impl ClaudeBackend {
                             agent_kind: AgentKind::Claude,
                             message: "Claude Code 进程已退出".into(),
                         };
-                        let _ = app.emit(
-                            "agent_event",
-                            json!({ "sessionId": session_id, "event": ev }),
-                        );
+                        sink.emit(ev);
                         break;
                     }
                     Ok(_) => {
@@ -502,18 +541,12 @@ impl ClaudeBackend {
                                                 let s = found.to_string_lossy().to_string();
                                                 *sp_guard = Some(s.clone());
                                                 drop(sp_guard);
-                                                let _ = app.emit(
-                                                    "agent_event",
-                                                    json!({
-                                                        "sessionId": session_id,
-                                                        "event": UnifiedEvent::SessionMeta {
-                                                            session_path: Some(s),
-                                                            remote_session_id: None,
-                                                            model: None,
-                                                            permission_mode: None,
-                                                        }
-                                                    }),
-                                                );
+                                                sink.emit(UnifiedEvent::SessionMeta {
+                                                    session_path: Some(s),
+                                                    remote_session_id: None,
+                                                    model: None,
+                                                    permission_mode: None,
+                                                });
                                             }
                                         }
                                     }
@@ -537,10 +570,7 @@ impl ClaudeBackend {
                                 }
                                 _ => {}
                             }
-                            let _ = app.emit(
-                                "agent_event",
-                                json!({ "sessionId": session_id, "event": ev }),
-                            );
+                            sink.emit(ev);
                         }
                     }
                     Err(e) => {
@@ -816,6 +846,33 @@ impl ClaudeBackend {
         extract_control_response_body(&resp)?;
         *self.permission_mode.lock().await = mode.clone();
         Ok(json!({ "permissionMode": mode }))
+    }
+
+    /// 供群聊并行只读轮次动态下发/清空 `permissions.deny`（Stage 1 C3b 实测通过）。
+    pub async fn apply_readonly_deny(&mut self, deny: bool) -> Result<(), String> {
+        let deny_list: Vec<&str> = if deny {
+            vec![
+                "Write",
+                "Edit",
+                "Bash",
+                "PowerShell",
+                "NotebookEdit",
+                "mcp__*",
+            ]
+        } else {
+            Vec::new()
+        };
+        let resp = self
+            .send_control_request(
+                json!({
+                    "subtype": "apply_flag_settings",
+                    "settings": { "permissions": { "deny": deny_list } },
+                }),
+                10,
+            )
+            .await?;
+        extract_control_response_body(&resp)?;
+        Ok(())
     }
 
     pub async fn respond_permission(

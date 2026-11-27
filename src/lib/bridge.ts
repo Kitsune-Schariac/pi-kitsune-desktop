@@ -1,0 +1,108 @@
+// 跨 Agent 召唤 / 桥接与进程预算统一前端契约（对应 Rust `runtime/invoker.rs`、`runtime/pool.rs`、`lib.rs`）
+import { AGENT_META, type AgentKind, type MessageUsage } from "./agent";
+
+export type BridgeAccessMode = "read_only" | "read_write";
+export type BridgeCallKind = "summon" | "bridge";
+export type BridgeCallStatus = "running" | "ok" | "error" | "timeout" | "cancelled";
+
+export interface ToolCountSummary {
+  name: string;
+  count: number;
+}
+
+export interface RuntimeBudget {
+  activeCount: number;
+  maxCount: number;
+  idleWorkerCount: number;
+}
+
+export interface BridgeCallRecord {
+  callId: string;
+  kind: BridgeCallKind;
+  ownerSessionId: string;
+  workerSessionId: string;
+  callerKind: AgentKind;
+  targetKind: AgentKind;
+  mode: BridgeAccessMode;
+  toolCallId?: string | null;
+  promptPreview: string;
+  startedAt: number;
+  finishedAt?: number | null;
+  status: BridgeCallStatus;
+  reply: string;
+  truncated: boolean;
+  toolSummary: ToolCountSummary[];
+  usage: MessageUsage | null;
+  durationMs: number | null;
+  error: string | null;
+  /** 显式召唤场景：用户已点击「将结论发给主 Agent」 */
+  adopted?: boolean;
+  /** 显式召唤场景：用户已点击「忽略」 */
+  dismissed?: boolean;
+}
+
+export type BridgeEvent =
+  | {
+      type: "call_started";
+      callId: string;
+      kind: BridgeCallKind;
+      ownerSessionId: string;
+      workerSessionId: string;
+      callerKind: AgentKind;
+      targetKind: AgentKind;
+      mode: BridgeAccessMode;
+      toolCallId?: string | null;
+      promptPreview: string;
+      startedAt: number;
+    }
+  | {
+      type: "call_finished";
+      callId: string;
+      kind: BridgeCallKind;
+      ownerSessionId: string;
+      workerSessionId: string;
+      targetKind: AgentKind;
+      status: Exclude<BridgeCallStatus, "running">;
+      reply: string;
+      truncated: boolean;
+      toolSummary: ToolCountSummary[];
+      usage: MessageUsage | null;
+      durationMs: number;
+      error?: string | null;
+    };
+
+export function formatBridgeDuration(ms: number | null | undefined): string {
+  if (ms == null || ms < 0) return "—";
+  if (ms < 1000) return `${Math.max(1, Math.round(ms))}ms`;
+  const sec = Math.floor(ms / 1000);
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const rs = sec % 60;
+  return `${m}m ${rs}s`;
+}
+
+export function formatBridgeTokens(usage: MessageUsage | null | undefined): string | null {
+  if (!usage) return null;
+  const total = (usage.input || 0) + (usage.output || 0) + (usage.cacheRead || 0);
+  if (total <= 0) return null;
+  const fmt = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : `${n}`);
+  return `${fmt(usage.input)}↑ ${fmt(usage.output)}↓`;
+}
+
+export function formatBridgeCost(cost: number | null | undefined): string | null {
+  if (cost == null || Number.isNaN(cost) || cost <= 0) return null;
+  return cost < 0.01 ? `$${cost.toFixed(4)}` : `$${cost.toFixed(2)}`;
+}
+
+/** 将伙伴的只读第二意见包装为结构化参考文本，注入主会话（由用户主动点击触发） */
+export function formatSummonAdoptionPrompt(call: BridgeCallRecord): string {
+  const label = AGENT_META[call.targetKind]?.label ?? call.targetKind;
+  return [
+    `[来自 ${label} 的只读审查意见（供参考）]`,
+    `问题摘要：${call.promptPreview}`,
+    "",
+    call.reply.trim(),
+    "",
+    "请结合以上外部意见评估是否需要调整当前方案，如有分歧请明确说明理由。",
+  ].join("\n");
+}

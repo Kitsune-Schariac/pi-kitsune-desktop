@@ -229,19 +229,34 @@ pub fn build_initialize_request(id: u64) -> Value {
     })
 }
 
+#[allow(dead_code)]
 pub fn build_session_new_request(id: u64, cwd: &str) -> Value {
+    build_session_new_request_with_mcp(id, cwd, &[])
+}
+
+pub fn build_session_new_request_with_mcp(id: u64, cwd: &str, mcp_servers: &[Value]) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
         "method": "session/new",
         "params": {
             "cwd": cwd,
-            "mcpServers": []
+            "mcpServers": mcp_servers
         }
     })
 }
 
+#[allow(dead_code)]
 pub fn build_session_load_request(id: u64, session_id: &str, cwd: &str) -> Value {
+    build_session_load_request_with_mcp(id, session_id, cwd, &[])
+}
+
+pub fn build_session_load_request_with_mcp(
+    id: u64,
+    session_id: &str,
+    cwd: &str,
+    mcp_servers: &[Value],
+) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -249,7 +264,7 @@ pub fn build_session_load_request(id: u64, session_id: &str, cwd: &str) -> Value
         "params": {
             "sessionId": session_id,
             "cwd": cwd,
-            "mcpServers": []
+            "mcpServers": mcp_servers
         }
     })
 }

@@ -19,6 +19,47 @@ pub use prompt::{UserPromptKind, UserPromptRequest, UserPromptResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// 跨后端访问权限级别（供桥接 `consult`/`execute` 与群聊并行只读共用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessMode {
+    ReadOnly,
+    #[default]
+    ReadWrite,
+}
+
+/// 统一后端启动扩展参数（零全局配置污染注入、只读硬约束、临时线程与动态工具扩展位）。
+#[derive(Debug, Clone, Default)]
+pub struct SpawnOptions {
+    pub access_mode: AccessMode,
+    /// 是否临时无历史落盘（`consult` Worker 默认 true）。
+    pub ephemeral: bool,
+    /// 是否将只读文件访问限制在 `cwd` 目录内（Pi 扩展与 Claude `--restricted`）。
+    pub confine_to_cwd: bool,
+    /// 本地 Bridge 控制面 URL (`http://127.0.0.1:<port>`)。
+    pub bridge_url: Option<String>,
+    /// 该子进程独占的高熵 CSPRNG Bearer Token（仅走环境变量，绝不落盘）。
+    pub instance_token: Option<String>,
+    /// Claude Worker 单进程费用上限（可选）。
+    pub claude_max_budget_usd: Option<f64>,
+    /// Stage 3：Claude 无密钥临时 `--mcp-config` 路径。
+    pub claude_mcp_config_path: Option<String>,
+    /// Stage 3：Claude `--allowedTools` 参数（如 `mcp__kitsune_bridge__*`）。
+    pub claude_allowed_tools: Option<String>,
+    /// Stage 3：Claude `--append-system-prompt-file` 路径。
+    pub claude_append_system_prompt_file: Option<String>,
+    /// Stage 3：Codex `developerInstructions`。
+    pub codex_developer_instructions: Option<String>,
+    /// Stage 3：Codex `thread/start` `dynamicTools` 列表。
+    pub codex_dynamic_tools: Option<Vec<Value>>,
+    /// Stage 3：Codex 额外 `-c` 配置覆写（如恢复会话 stdio MCP 或只读清空 `mcp_servers={}`）。
+    pub codex_extra_config_args: Vec<String>,
+    /// Stage 3：ACP `session/new` & `session/load` 的 `mcpServers` 列表。
+    pub acp_mcp_servers: Vec<Value>,
+    /// Stage 3：ACP 开启 `auto_allow_tools` 时自动放行 `mcp_kitsune_bridge_*` 权限请求。
+    pub acp_auto_allow_bridge_mcp: bool,
+}
+
 /// 支持的 Agent CLI 标识 (跨 Rust / TS 契约统一小写字符串)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -556,6 +597,31 @@ impl AgentRuntime {
             Self::Claude(rt) => rt.stop().await,
             Self::Acp(rt) => rt.stop().await,
             Self::Codex(rt) => rt.stop().await,
+        }
+    }
+
+    /// 供群聊编排器逐轮动态切换只读/可写约束（Pi 由控制扩展经策略端点自动切换，此处主要覆盖 Claude/Codex/Agy）。
+    pub async fn apply_turn_readonly(
+        &mut self,
+        readonly: bool,
+        restore_mode: Option<&str>,
+    ) -> Result<(), String> {
+        match self {
+            Self::Pi(_) => Ok(()),
+            Self::Claude(rt) => rt.apply_readonly_deny(readonly).await,
+            Self::Codex(rt) => {
+                rt.set_readonly_override(readonly).await;
+                Ok(())
+            }
+            Self::Acp(rt) => {
+                let target = if readonly {
+                    "plan"
+                } else {
+                    restore_mode.unwrap_or("default")
+                };
+                let _ = rt.set_permission_mode(target.to_string()).await?;
+                Ok(())
+            }
         }
     }
 }

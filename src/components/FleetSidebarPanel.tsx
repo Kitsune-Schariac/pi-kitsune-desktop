@@ -7,13 +7,17 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   Bot, Cpu, Clock, Coins, ListChecks, ChevronRight, ChevronLeft,
   X, RefreshCw, Loader2, AlertCircle, FileText, Database, MessageSquareText,
-  ChevronDown, CheckCircle2, Wrench,
+  ChevronDown, CheckCircle2, Wrench, Lock, ArrowRight, Square, Trash2,
 } from "lucide-react";
 import {
   useFleetStore, toArtifactEntry, toStreamEntry, parseSessionUuid,
   type FleetEntry, type FleetRunSummary, type FleetStepSummary,
 } from "../store/fleet";
 import { useSessionStore, mapHistoryEntries, type ChatEntry } from "../store/session";
+import { useBridgeStore } from "../store/bridge";
+import { AGENT_META } from "../lib/agent";
+import type { BridgeCallRecord } from "../lib/bridge";
+import { AgentBadge } from "./AgentBadge";
 import { useFleetStreamEntries } from "../hooks/useFleetStreamEntries";
 import { buildTimeline } from "../lib/timeline";
 import { TurnView } from "./timeline/TurnView";
@@ -23,7 +27,8 @@ import { EmptyHint, Segmented } from "./ui";
 type View =
   | { kind: "fleet" }
   | { kind: "run"; dir: string }
-  | { kind: "subsession"; dir: string; sessionFile: string; title: string };
+  | { kind: "subsession"; dir: string; sessionFile: string; title: string }
+  | { kind: "worker"; callId: string };
 
 function fmtDuration(ms: number): string {
   if (!ms || ms < 0) return "0s";
@@ -90,11 +95,22 @@ export function FleetSidebarPanel({ onClose }: Props) {
   const pendingRunDir = useFleetStore((s) => s.pendingRunDir);
   const consumePendingRunDir = useFleetStore((s) => s.consumePendingRunDir);
 
+  const activeSessionId = useSessionStore((s) => s.activeSessionId);
   const sessionPath = useSessionStore((s) => {
     const id = s.activeSessionId;
     return id ? s.sessions[id]?.sessionPath : null;
   });
   const streamEntries = useFleetStreamEntries();
+
+  const callsById = useBridgeStore((s) => s.callsById);
+  const orderByOwner = useBridgeStore((s) => s.orderByOwner);
+  const selectedWorkerCallId = useBridgeStore((s) => s.selectedWorkerCallId);
+  const clearWorkerInspector = useBridgeStore((s) => s.clearWorkerInspector);
+  const cancelCall = useBridgeStore((s) => s.cancelCall);
+  const budget = useBridgeStore((s) => s.budget);
+  const reclaiming = useBridgeStore((s) => s.reclaiming);
+  const refreshBudget = useBridgeStore((s) => s.refreshBudget);
+  const reclaimIdleWorkers = useBridgeStore((s) => s.reclaimIdleWorkers);
 
   const [view, setView] = useState<View>({ kind: "fleet" });
   const [now, setNow] = useState(Date.now());
@@ -108,14 +124,24 @@ export function FleetSidebarPanel({ onClose }: Props) {
     }
   }, [pendingRunDir, consumePendingRunDir]);
 
+  // 消费来自主时间线 BridgeCallCard 的「查看过程」下钻请求
+  useEffect(() => {
+    if (!selectedWorkerCallId) return;
+    setView({ kind: "worker", callId: selectedWorkerCallId });
+    clearWorkerInspector();
+  }, [selectedWorkerCallId, clearWorkerInspector]);
+
   useEffect(() => {
     startPolling();
+    void refreshBudget();
     const tick = setInterval(() => setNow(Date.now()), 1000);
+    const budgetTick = setInterval(() => void refreshBudget(), 5000);
     return () => {
       stopPolling();
       clearInterval(tick);
+      clearInterval(budgetTick);
     };
-  }, [startPolling, stopPolling]);
+  }, [startPolling, stopPolling, refreshBudget]);
 
   useEffect(() => {
     if (view.kind === "run") {
@@ -130,13 +156,30 @@ export function FleetSidebarPanel({ onClose }: Props) {
       if (e.key !== "Escape") return;
       if (view.kind === "subsession") {
         setView({ kind: "run", dir: view.dir });
-      } else if (view.kind === "run") {
+      } else if (view.kind === "run" || view.kind === "worker") {
         setView({ kind: "fleet" });
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [view]);
+
+  const bridgeCalls = useMemo<BridgeCallRecord[]>(() => {
+    const list =
+      scope === "current" && activeSessionId
+        ? (orderByOwner[activeSessionId] ?? [])
+            .map((id) => callsById[id])
+            .filter((c): c is BridgeCallRecord => Boolean(c))
+        : Object.values(callsById);
+    return [...list].sort((a, b) => {
+      if (a.status === "running" && b.status !== "running") return -1;
+      if (b.status === "running" && a.status !== "running") return 1;
+      return b.startedAt - a.startedAt;
+    });
+  }, [callsById, orderByOwner, scope, activeSessionId]);
+
+  const activeWorkerCall =
+    view.kind === "worker" ? callsById[view.callId] ?? null : null;
 
   const runSummary = useMemo<FleetRunSummary | null>(
     () => (view.kind === "run" ? runs.find((r) => r.dir === view.dir) ?? null : null),
@@ -186,7 +229,7 @@ export function FleetSidebarPanel({ onClose }: Props) {
   }, [merged.entries]);
 
   const effectiveScope: "current" | "all" =
-    scope === "current" && currentUuid !== "" ? "current" : "all";
+    scope === "current" && (currentUuid !== "" || !!activeSessionId) ? "current" : "all";
 
   return (
     <>
@@ -206,10 +249,13 @@ export function FleetSidebarPanel({ onClose }: Props) {
             <div className="flex shrink-0 items-center gap-1">
               <button
                 type="button"
-                onClick={() => void refresh()}
+                onClick={() => {
+                  void refresh();
+                  void refreshBudget();
+                }}
                 disabled={loading}
                 className="grid h-7 w-7 place-items-center rounded-md text-fg-3 transition-colors duration-fast ease-out hover:bg-hover hover:text-fg disabled:opacity-40"
-                title="刷新代理状态"
+                title="刷新代理与进程预算"
               >
                 <RefreshCw className={`h-[14px] w-[14px] ${loading ? "animate-spin" : ""}`} />
               </button>
@@ -225,6 +271,31 @@ export function FleetSidebarPanel({ onClose }: Props) {
               )}
             </div>
           </div>
+
+          {/* 进程预算条：运行中进程 N/10 + 一键回收空闲 Worker */}
+          {budget && (
+            <div className="flex items-center justify-between gap-2 border-t border-line bg-well/40 px-3 py-1.5 text-meta tabular-nums text-fg-3">
+              <span>
+                运行中进程{" "}
+                <b className={`font-mono font-medium ${budget.activeCount >= budget.maxCount ? "text-warn" : "text-fg"}`}>
+                  {budget.activeCount}/{budget.maxCount}
+                </b>
+                {budget.idleWorkerCount > 0 && (
+                  <span className="ml-1.5 text-fg-4">({budget.idleWorkerCount} 空闲)</span>
+                )}
+              </span>
+              <button
+                type="button"
+                disabled={reclaiming || budget.idleWorkerCount === 0}
+                onClick={() => void reclaimIdleWorkers()}
+                className="inline-flex h-6 items-center gap-1 rounded px-2 text-meta text-fg-2 transition-colors duration-fast ease-out hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-40"
+                title="回收全部空闲的跨 Agent Worker 进程"
+              >
+                <Trash2 className="h-3 w-3" />
+                回收空闲
+              </button>
+            </div>
+          )}
 
           {/* 顶部汇总遥测条 */}
           {totals.count > 0 && (
@@ -246,6 +317,60 @@ export function FleetSidebarPanel({ onClose }: Props) {
                   {fmtCost(totals.cost)}
                 </span>
               )}
+            </div>
+          )}
+        </div>
+      ) : view.kind === "worker" ? (
+        <div className="shrink-0 border-b border-line">
+          <div className="flex items-center gap-2 px-3 py-2">
+            <button
+              type="button"
+              onClick={() => setView({ kind: "fleet" })}
+              className="flex items-center rounded-md p-1 text-fg-2 transition-colors duration-fast ease-out hover:bg-hover hover:text-fg"
+              title="返回代理列表 (Esc)"
+            >
+              <ChevronLeft className="h-4 w-4" />
+            </button>
+            {activeWorkerCall ? (
+              <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                <StatusDot
+                  state={activeWorkerCall.status}
+                  active={activeWorkerCall.status === "running"}
+                />
+                <AgentBadge kind={activeWorkerCall.callerKind} size="sm" />
+                <ArrowRight className="h-3 w-3 shrink-0 text-fg-4" />
+                <AgentBadge kind={activeWorkerCall.targetKind} size="sm" />
+                <span className="truncate text-label font-medium text-fg">
+                  {AGENT_META[activeWorkerCall.targetKind]?.label ?? activeWorkerCall.targetKind}
+                </span>
+                {activeWorkerCall.status === "running" && (
+                  <button
+                    type="button"
+                    onClick={() => void cancelCall(activeWorkerCall.callId)}
+                    className="ml-auto inline-flex h-6 items-center gap-1 rounded bg-[color-mix(in_srgb,var(--err)_12%,transparent)] px-2 text-meta text-err hover:bg-[color-mix(in_srgb,var(--err)_20%,transparent)]"
+                  >
+                    <Square className="h-2.5 w-2.5 fill-current" />
+                    停止
+                  </button>
+                )}
+              </div>
+            ) : (
+              <span className="text-meta text-fg-3">调用记录不存在</span>
+            )}
+          </div>
+          {activeWorkerCall && (
+            <div className="flex items-center gap-2 bg-well px-3 py-1.5 text-meta text-fg-3">
+              <Lock className="h-3 w-3 shrink-0" />
+              <span>
+                {activeWorkerCall.kind === "summon" ? "显式只读召唤" : "跨 Agent 桥接咨询"} · 实时过程
+              </span>
+              <span className="ml-auto font-mono tabular-nums">
+                {fmtDuration(
+                  activeWorkerCall.status === "running"
+                    ? Math.max(0, now - activeWorkerCall.startedAt)
+                    : activeWorkerCall.durationMs ?? 0,
+                )}
+              </span>
             </div>
           )}
         </div>
@@ -302,11 +427,15 @@ export function FleetSidebarPanel({ onClose }: Props) {
           <FleetList
             entries={merged.entries}
             otherActive={merged.otherActive}
+            bridgeCalls={bridgeCalls}
             scope={effectiveScope}
             lastError={lastError}
             now={now}
             onOpenRun={(dir) => setView({ kind: "run", dir })}
+            onOpenWorker={(callId) => setView({ kind: "worker", callId })}
           />
+        ) : view.kind === "worker" ? (
+          <WorkerLiveView call={activeWorkerCall} />
         ) : view.kind === "run" ? (
           <RunDetail
             summary={runSummary}
@@ -330,23 +459,27 @@ export function FleetSidebarPanel({ onClose }: Props) {
 export { FleetSidebarPanel as SubagentSidebarPanel };
 
 function FleetList({
-  entries, otherActive, scope, lastError, now, onOpenRun,
+  entries, otherActive, bridgeCalls, scope, lastError, now, onOpenRun, onOpenWorker,
 }: {
   entries: FleetEntry[];
   otherActive: FleetEntry[];
+  bridgeCalls: BridgeCallRecord[];
   scope: "current" | "all";
   lastError: string | null;
   now: number;
   onOpenRun: (dir: string) => void;
+  onOpenWorker: (callId: string) => void;
 }) {
-  if (entries.length === 0 && otherActive.length === 0 && !lastError) {
+  if (entries.length === 0 && otherActive.length === 0 && bridgeCalls.length === 0 && !lastError) {
     return (
       <div className="p-4">
         <EmptyHint
           icon={<Bot className="h-5 w-5" />}
-          title={scope === "current" ? "本会话暂无子代理记录" : "暂无子代理任务"}
+          title={scope === "current" ? "本会话暂无代理协作记录" : "暂无代理或召唤任务"}
         >
-          {scope === "current" ? "主会话派发 Subagent 后会在此呈现进度与拓扑" : "未发现子代理运行产物"}
+          {scope === "current"
+            ? "在输入框 @伙伴 召唤外部 Agent，或主会话派发 Subagent 后会在此实时呈现"
+            : "未发现子代理运行产物或跨 Agent 召唤记录"}
         </EmptyHint>
       </div>
     );
@@ -357,6 +490,46 @@ function FleetList({
 
   return (
     <div className="space-y-3 p-3">
+      {bridgeCalls.length > 0 && (
+        <section className="space-y-2">
+          <div className="px-1 text-meta font-semibold uppercase tracking-wide text-fg-4">
+            跨 Agent 召唤 / 桥接 ({bridgeCalls.length})
+          </div>
+          <div className="space-y-1.5">
+            {bridgeCalls.slice(0, 20).map((call) => {
+              const running = call.status === "running";
+              const dur = running ? Math.max(0, now - call.startedAt) : call.durationMs ?? 0;
+              return (
+                <button
+                  key={call.callId}
+                  type="button"
+                  onClick={() => onOpenWorker(call.callId)}
+                  className="tel-card flex w-full flex-col gap-1.5 text-left transition-colors duration-fast ease-out hover:border-line-2"
+                >
+                  <div className="flex items-center gap-1.5">
+                    <StatusDot state={call.status} active={running} />
+                    <AgentBadge kind={call.callerKind} size="sm" />
+                    <ArrowRight className="h-3 w-3 shrink-0 text-fg-4" />
+                    <AgentBadge kind={call.targetKind} size="sm" />
+                    <span className="truncate text-label font-medium text-fg">
+                      {AGENT_META[call.targetKind]?.label ?? call.targetKind}
+                    </span>
+                    <span className="ml-auto shrink-0 font-mono text-meta tabular-nums text-fg-3">
+                      {fmtDuration(dur)}
+                    </span>
+                  </div>
+                  {call.promptPreview && (
+                    <div className="truncate text-meta text-fg-3" title={call.promptPreview}>
+                      {call.promptPreview}
+                    </div>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {lastError && (
         <div className="flex items-center gap-2 rounded-md bg-well px-3 py-2 text-meta text-fg-3">
           <AlertCircle className="h-3 w-3 shrink-0" />
@@ -926,10 +1099,52 @@ function SubSessionView({ sessionFile }: { sessionFile: string }) {
   );
 }
 
+function WorkerLiveView({ call }: { call: BridgeCallRecord | null }) {
+  const [openStepId, setOpenStepId] = useState<string | null>(null);
+  const workerSession = useSessionStore((s) =>
+    call?.workerSessionId ? s.sessions[call.workerSessionId] ?? null : null,
+  );
+  const handleStepClick = useCallback((entry: ChatEntry) => {
+    setOpenStepId((cur) => (cur === entry.id ? null : entry.id));
+  }, []);
+
+  if (!call) {
+    return <Hint text="调用记录已清除" />;
+  }
+  const entries = workerSession?.entries ?? [];
+  if (entries.length === 0) {
+    if (call.status === "running") {
+      return <Hint icon={<Loader2 className="h-4 w-4 animate-spin text-accent" />} text="等待 Worker 输出…" />;
+    }
+    if (call.reply) {
+      return (
+        <div className="p-3 text-body text-fg-2">
+          <div className="whitespace-pre-wrap break-words">{call.reply}</div>
+        </div>
+      );
+    }
+    return <Hint text={call.error || "暂无过程条目"} />;
+  }
+  return (
+    <div className="fs-session">
+      <SubSessionTimeline
+        entries={entries}
+        live={Boolean(workerSession?.isStreaming)}
+        streamingReplyId={workerSession?.isStreaming ? workerSession.currentAssistantId : null}
+        openStepId={openStepId}
+        onStepClick={handleStepClick}
+        onCollapse={() => setOpenStepId(null)}
+      />
+    </div>
+  );
+}
+
 function SubSessionTimeline({
-  entries, openStepId, onStepClick, onCollapse,
+  entries, live = false, streamingReplyId = null, openStepId, onStepClick, onCollapse,
 }: {
   entries: ChatEntry[];
+  live?: boolean;
+  streamingReplyId?: string | null;
   openStepId: string | null;
   onStepClick: (entry: ChatEntry) => void;
   onCollapse: () => void;
@@ -941,12 +1156,12 @@ function SubSessionTimeline({
   );
   return (
     <div className="chat-col compact">
-      {turns.map((turn) => (
+      {turns.map((turn, idx) => (
         <TurnView
           key={turn.id}
           turn={turn}
-          live={false}
-          streamingReplyId={null}
+          live={live && idx === turns.length - 1}
+          streamingReplyId={streamingReplyId}
           selectedId={openStepId}
           revealSeq={0}
           onStepClick={onStepClick}

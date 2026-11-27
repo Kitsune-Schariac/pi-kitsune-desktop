@@ -4,12 +4,14 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useSessionStore } from "../store/session";
 import { useProjectsStore } from "../store/projects";
 import { useAgentsStore } from "../store/agents";
+import { useBridgeStore } from "../store/bridge";
 import type { ModelInfo } from "../store/session";
-import { PI_CAPABILITIES, PERMISSION_MODE_LABELS } from "../lib/agent";
+import { AGENT_META, PI_CAPABILITIES, PERMISSION_MODE_LABELS, type AgentKind } from "../lib/agent";
 import {
   Send, Square, Paperclip, X, ChevronDown, Cpu, Brain, Shield, Loader2,
-  ArrowUp, ArrowDown, Clock, DollarSign, Gauge, Database, FolderGit2, Slash, FilePlus2,
+  ArrowUp, ArrowDown, Clock, DollarSign, Gauge, Database, FolderGit2, Slash, FilePlus2, Lock,
 } from "lucide-react";
+import { AgentBadge } from "./AgentBadge";
 import { QueueIndicator } from "./QueueIndicator";
 import { TodoPlanCard } from "./composer/TodoPlanCard";
 import { GuidedPromptCard } from "./composer/GuidedPromptCard";
@@ -193,6 +195,8 @@ export function InputBar({
 }) {
   const [text, setText] = useState("");
   const [refs, setRefs] = useState<Ref[]>([]);
+  /** 场景 2a：通过 @伙伴 选中的显式只读召唤目标，提交时走 summon_agent 而不打断主会话 */
+  const [summonTarget, setSummonTarget] = useState<AgentKind | null>(null);
   const [ctxOpen, setCtxOpen] = useState(false);
   // 空状态项目 chip 的弹层开合 (切项目后自动收起)
   const [projectOpen, setProjectOpen] = useState(false);
@@ -303,14 +307,20 @@ export function InputBar({
 
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
 
-  // 进入会话后收起空状态项目弹层 (避免关闭会话回到空状态时弹层复位重开)
+  // 进入会话或切换会话后收起空状态项目弹层并清除未发出的显式召唤目标
   useEffect(() => {
     if (activeSessionId) setProjectOpen(false);
+    setSummonTarget(null);
   }, [activeSessionId]);
   const sessions = useSessionStore((s) => s.sessions);
   const active = activeSessionId ? sessions[activeSessionId] : null;
   const caps = active?.capabilities ?? PI_CAPABILITIES;
+  const agents = useAgentsStore((s) => s.agents);
   const lastAgent = useAgentsStore((s) => s.lastAgent);
+  const summonPartners = useMemo(
+    () => (active ? agents.filter((a) => a.available && a.kind !== active.agentKind) : []),
+    [agents, active],
+  );
   const isStreaming = active?.isStreaming ?? false;
   const contextUsage = active?.contextUsage ?? null;
   const turnStats = active?.turnStats ?? null;
@@ -488,6 +498,20 @@ export function InputBar({
     // openai-completions 适配层不滤空 text 块, 空串会原样发给上游, 部分中转会直接拒掉
     const parts = buildRefsParts(refs);
     const full = (text.trim() + parts.textRefs).trim() || "[图片]";
+    // 场景 2a：若用户通过 @伙伴 指定了显式召唤目标，则走只读召唤路径，不污染主会话
+    if (summonTarget && activeSessionId) {
+      const target = summonTarget;
+      setText("");
+      setRefs([]);
+      setSummonTarget(null);
+      try {
+        await useBridgeStore.getState().summonAgent(activeSessionId, target, full);
+      } catch (e) {
+        showHint(`召唤 ${AGENT_META[target]?.label ?? target} 失败: ${String(e)}`);
+      }
+      textareaRef.current?.focus({ preventScroll: true });
+      return;
+    }
     const images = parts.images.length ? parts.images : undefined;
     if (mode === "steer") await sendSteer(activeSessionId!, full, images);
     else if (mode === "followUp") await sendFollowUp(activeSessionId!, full, images);
@@ -579,6 +603,23 @@ export function InputBar({
     });
     setRefs((prev) => [...prev, r]);
     dismissedRef.current = null; // 选中是主动操作: 下次 @ 正常重弹
+    closePopup();
+  };
+
+  // @ 伙伴选中: 删除触发文本并挂载只读召唤目标 chip
+  const handlePickPartner = (kind: AgentKind) => {
+    const tr = triggerPosRef.current;
+    if (tr >= 0) {
+      let end = tr + 1;
+      while (end < text.length && !/\s/.test(text[end])) end++;
+      setText(text.slice(0, tr) + text.slice(end));
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) { el.focus({ preventScroll: true }); el.setSelectionRange(tr, tr); }
+      });
+    }
+    setSummonTarget(kind);
+    dismissedRef.current = null;
     closePopup();
   };
 
@@ -712,6 +753,11 @@ export function InputBar({
     }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
+      // 显式只读召唤：即使主会话正在流式也可并行发起（只读 Worker 独立进程）
+      if (summonTarget) {
+        void handleSend("prompt");
+        return;
+      }
       // 对齐 pi TUI 官方行为: 运行中 Alt+Enter 排队 followUp, 空闲时 Alt+Enter 与 Enter 等价直接发送
       // (pi 的 followUp 队列只在下一次 turn 时投递, 空闲排队会造成消息悬挂不投递)
       if (isStreaming) {
@@ -801,7 +847,9 @@ export function InputBar({
               <MentionPopup
                 root={active?.cwd || emptyProject}
                 query={popup.query}
+                partners={summonPartners}
                 onPick={handlePickMention}
+                onPickPartner={handlePickPartner}
                 onClose={() => dismissPopup(true)}
                 ref={mentionRef}
               />
@@ -818,9 +866,24 @@ export function InputBar({
               />
             )}
           </div>
-          {/* 引用 chips: 类型图标 + 标题 + 元信息, 点击预览, × 移除 */}
-          {refs.length > 0 && (
+          {/* 显式只读召唤目标 chip + 引用 chips */}
+          {(summonTarget || refs.length > 0) && (
             <div className="mb-2 flex flex-wrap gap-2">
+              {summonTarget && (
+                <span className="flex h-7 items-center gap-1.5 rounded-full border border-line-2 bg-accent-soft pl-2 pr-1 text-label text-fg">
+                  <AgentBadge kind={summonTarget} size="sm" />
+                  <Lock className="h-3 w-3 text-fg-3" />
+                  <span>只读召唤 {AGENT_META[summonTarget]?.label ?? summonTarget}</span>
+                  <button
+                    type="button"
+                    onClick={() => setSummonTarget(null)}
+                    className="grid h-5 w-5 place-items-center rounded-full text-fg-4 transition duration-fast ease-out hover:bg-hover hover:text-fg"
+                    title="取消召唤目标"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              )}
               {refs.map((r, i) => {
                 const Icon = refIcon(r);
                 const meta = refMetaText(r);
@@ -901,11 +964,13 @@ export function InputBar({
           onMouseUp={handleCursorMove}
           onPaste={handlePaste}
           placeholder={
-            isStreaming
-              ? caps.steer
-                ? "运行中: Enter 发 steer 指导, Alt+Enter 排队后续"
-                : "Agent 正在运行中…"
-              : "输入消息, Enter 发送 (@ 引用文件/技能, / 命令)"
+            summonTarget
+              ? `向 ${AGENT_META[summonTarget]?.label ?? summonTarget} 发起只读召唤，Enter 发送…`
+              : isStreaming
+                ? caps.steer
+                  ? "运行中: Enter 发 steer 指导, Alt+Enter 排队后续"
+                  : "Agent 正在运行中…"
+                : "输入消息, Enter 发送 (@ 召唤伙伴/引用文件, / 命令)"
           }
           rows={2}
           className="max-h-[256px] w-full resize-none overflow-y-auto bg-transparent px-5 pb-1 pt-4 text-lead leading-relaxed text-fg outline-none placeholder:text-fg-4"
@@ -1066,7 +1131,7 @@ export function InputBar({
               />
             )}
 
-            {isStreaming ? (
+            {isStreaming && !summonTarget ? (
               <button
                 onClick={() => activeSessionId && abort(activeSessionId)}
                 className="composer-send"
@@ -1080,7 +1145,7 @@ export function InputBar({
                 onClick={() => handleSend("prompt")}
                 disabled={!text.trim() && refs.length === 0}
                 className="composer-send"
-                title="发送"
+                title={summonTarget ? `只读召唤 ${AGENT_META[summonTarget]?.label ?? summonTarget}` : "发送"}
               >
                 <Send className="h-4 w-4" />
               </button>

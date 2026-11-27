@@ -2,11 +2,13 @@ mod agents_config;
 mod attach;
 mod backends;
 mod behavior_stats;
+mod bridge;
 mod capture;
 mod git;
 mod local_path;
 mod models_config;
 mod provider_probe;
+mod runtime;
 mod search;
 mod session_fs;
 mod settings_config;
@@ -16,98 +18,55 @@ mod token_stats;
 use backends::acp::{AcpBackend, AcpLaunchSpec};
 use backends::claude::ClaudeBackend;
 use backends::codex::CodexBackend;
-use backends::pi::{PiBackend, PiWarmPool};
-use backends::{AgentKind, AgentRuntime, UserPromptResponse};
-use std::collections::HashMap;
+use backends::pi::PiBackend;
+use backends::{AccessMode, AgentKind, AgentRuntime, SpawnOptions, UserPromptResponse};
+use runtime::event_hub::AgentEventHub;
+use runtime::invoker::{invoke_agent, InvokeRequest};
+use runtime::pool::{
+    generate_instance_token, stop_evicted_slots, RuntimeBudget, RuntimePool, SessionRole,
+    SessionSlot, TokenBinding, IDLE_WORKER_TTL,
+};
+use runtime::registry::{global_registry, OrchestratedKind};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager, State};
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
-const POOL_CAPACITY: usize = 6;
+/// 全局共享进程池：外层 `Arc<RuntimePool>` 内部采用两级细粒度锁（索引瞬时锁 + 每会话独立异步锁），
+/// 彻底消除跨会话 `.await` 阻塞。
+pub type SharedRuntime = Arc<RuntimePool>;
 
-/// 多 session 运行时池: HashMap 管理多个抽象 AgentRuntime, LRU 淘汰最久未活动的。
-/// PI 专属预热槽下沉到 `PiWarmPool`, 不污染其他 Agent 生命周期。
-struct RuntimePool {
-    runtimes: HashMap<String, AgentRuntime>,
-    last_active: HashMap<String, Instant>,
-    pi_warm: PiWarmPool,
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
-
-impl RuntimePool {
-    fn new() -> Self {
-        Self {
-            runtimes: HashMap::new(),
-            last_active: HashMap::new(),
-            pi_warm: PiWarmPool::new(),
-        }
-    }
-
-    /// 更新 session 最近活动时间 (LRU 依据)
-    fn touch(&mut self, session_id: &str) {
-        self.last_active.insert(session_id.to_string(), Instant::now());
-    }
-
-    /// 超过 capacity 时淘汰最久未活动的 runtime (graceful stop)
-    /// 淘汰后 emit session_evicted: 前端保留 entries 标记 detached, 切回走 reattach
-    async fn evict_lru(&mut self, app: &tauri::AppHandle) {
-        while self.runtimes.len() > POOL_CAPACITY {
-            let victim = self
-                .last_active
-                .iter()
-                .min_by_key(|(_, t)| *t)
-                .map(|(id, _)| id.clone());
-            let Some(id) = victim else { break };
-            if let Some(mut rt) = self.runtimes.remove(&id) {
-                let _ = rt.stop().await;
-            }
-            self.last_active.remove(&id);
-            let _ = app.emit("session_evicted", serde_json::json!({ "sessionId": id }));
-        }
-    }
-
-    /// 摘除池中所有与目标 Codex 会话冲突的旧 runtime，交由调用方在锁外 `stop()`：
-    /// - 持有相同 `thread_id` 的旧 `CodexBackend`（如开发期 HMR/页面刷新后重新打开同一历史会话，
-    ///   防止新旧 `codex app-server` 撞 `~/.codex/thread-writer-locks/<tid>.lock` 写锁自锁）
-    /// - 或同 `session_id` 的旧条目（防止 `insert` 覆盖时直接 drop 导致子进程与写锁泄漏）
-    fn take_conflicting_codex(
-        &mut self,
-        target_session_id: &str,
-        target_thread_id: Option<&str>,
-    ) -> Vec<(String, AgentRuntime)> {
-        let keys = find_conflicting_codex_keys(
-            self.runtimes
-                .iter()
-                .map(|(sid, rt)| (sid.as_str(), rt.codex_thread_id())),
-            target_session_id,
-            target_thread_id,
-        );
-        let mut removed = Vec::with_capacity(keys.len());
-        for key in keys {
-            self.last_active.remove(&key);
-            if let Some(rt) = self.runtimes.remove(&key) {
-                removed.push((key, rt));
-            }
-        }
-        removed
-    }
-
-    /// 清理所有 runtime (窗口关闭时)
-    async fn stop_all(&mut self) {
-        for (_, mut rt) in self.runtimes.drain() {
-            let _ = rt.stop().await;
-        }
-        self.last_active.clear();
-        self.pi_warm.stop().await;
-    }
-}
-
-type SharedRuntime = Arc<Mutex<RuntimePool>>;
 
 /// 应用版本号 (编译期来自 Cargo.toml): 标题栏展示用。
 #[tauri::command]
 fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
+}
+
+/// 查询当前全局运行时进程预算（供顶部/检查器轻量展示）。
+#[tauri::command]
+fn list_runtime_budget(state: State<'_, SharedRuntime>) -> RuntimeBudget {
+    state.budget_snapshot()
+}
+
+/// 一键回收全部空闲桥接 Worker 进程，释放内存。
+#[tauri::command]
+async fn reclaim_idle_workers(state: State<'_, SharedRuntime>) -> Result<u32, String> {
+    let victims = state.take_idle_workers(Duration::ZERO);
+    let count = victims.len() as u32;
+    for slot in victims {
+        let mut rt = slot.runtime.lock().await;
+        let _ = rt.stop().await;
+    }
+    Ok(count)
 }
 
 // --- 模型配置保存后的预热槽废弃 ---
@@ -116,14 +75,15 @@ fn app_version() -> String {
 /// 直接弃掉让下一个新建会话重新 spawn。已运行会话不受影响 (UI 侧提示重启)
 #[tauri::command]
 async fn discard_warm_runtime(state: State<'_, SharedRuntime>) -> Result<(), String> {
-    let mut guard = state.lock().await;
-    guard.pi_warm.drop_warm();
+    let mut warm = state.pi_warm.lock().await;
+    warm.drop_warm();
     Ok(())
 }
 
 /// 启动一个 Agent 会话, 返回 `{ sessionId, agentKind, capabilities, entries }` (多个会话并存)。
-/// 慢操作 (spawn/switch) 不持有全局锁, 避免并发打开会话互相阻塞。
+/// 慢操作 (spawn/switch) 与各会话命令均不持有全局池锁, 避免并发互相阻塞。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn start_session(
     app: tauri::AppHandle,
     state: State<'_, SharedRuntime>,
@@ -136,13 +96,11 @@ async fn start_session(
     session_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let kind = agent_kind.unwrap_or(AgentKind::Pi);
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_millis();
-    let session_id = session_id.unwrap_or_else(|| format!("sess_{now_ms}"));
-
+    let session_id = session_id.unwrap_or_else(|| format!("sess_{}", now_ms()));
+    let runtime_id = format!("rt_{session_id}");
     let cfg = agents_config::load_agents_config();
+    let pool = state.inner();
+
     match kind {
         AgentKind::Pi => {
             // 首帧直读: 历史会话 entries 由 Rust 直接解析 jsonl (零 pi 进程依赖, ~1ms, 锁外)
@@ -154,49 +112,104 @@ async fn start_session(
                 None => Vec::new(),
             };
 
-            // 阶段 1 (锁内, 快速): 取 warm / 丢弃不匹配 warm / 标记预热
-            let warm_rt;
-            let warm_epoch = {
-                let mut guard = state.lock().await;
-                warm_rt = match guard.pi_warm.take_warm(&cwd) {
+            // 阶段 1 (PiWarmPool 独立锁, 快速): 取 warm / 丢弃不匹配 warm / 标记预热
+            let (warm_rt, warm_epoch) = {
+                let mut warm = pool.pi_warm.lock().await;
+                let taken = match warm.take_warm(&cwd) {
                     Some(rt) => Some(rt),
                     None => {
-                        guard.pi_warm.drop_warm();
+                        warm.drop_warm();
                         None
                     }
                 };
-                guard.pi_warm.mark_warming()
+                let epoch = warm.mark_warming();
+                (taken, epoch)
             };
 
             // 阶段 2 (无锁, 慢操作): spawn (或复用 warm) + switch_session
             let reused_warm = warm_rt.is_some();
             let pi_override = cfg.pi_path.clone();
-            let mut pi = match warm_rt {
-                Some(rt) => rt,
+            let bridge_url = pool.bridge_base_url();
+
+            let (mut pi, instance_token) = match warm_rt {
+                Some(rt) => {
+                    let tok = rt.instance_token().map(str::to_string);
+                    (rt, tok)
+                }
                 None => {
-                    PiBackend::spawn(
-                        app.clone(),
-                        session_id.clone(),
+                    let tok = generate_instance_token();
+                    pool.register_token(
+                        tok.clone(),
+                        TokenBinding {
+                            runtime_id: runtime_id.clone(),
+                            session_id: session_id.clone(),
+                            agent_kind: AgentKind::Pi,
+                            cwd: cwd.clone(),
+                            role: SessionRole::UserPrimary,
+                            access_mode: AccessMode::ReadWrite,
+                            confine_to_cwd: false,
+                            bridge_enabled: false,
+                        },
+                    );
+                    let opts = SpawnOptions {
+                        access_mode: AccessMode::ReadWrite,
+                        ephemeral: false,
+                        confine_to_cwd: false,
+                        bridge_url: bridge_url.clone(),
+                        instance_token: Some(tok.clone()),
+                        ..Default::default()
+                    };
+                    let sink = pool.event_hub.sink(session_id.clone());
+                    let rt = match PiBackend::spawn(
+                        sink,
                         cwd.clone(),
                         provider,
                         model,
                         pi_override.clone(),
+                        opts,
                     )
-                    .await?
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            pool.remove_token(&tok);
+                            return Err(e);
+                        }
+                    };
+                    (rt, Some(tok))
                 }
             };
+
             if reused_warm {
                 pi.rebind_session(session_id.clone()).await;
+                if let Some(ref tok) = instance_token {
+                    pool.update_token_binding(tok, |b| {
+                        b.session_id = session_id.clone();
+                        b.runtime_id = runtime_id.clone();
+                        b.cwd = cwd.clone();
+                        b.role = SessionRole::UserPrimary;
+                        b.access_mode = AccessMode::ReadWrite;
+                        b.confine_to_cwd = false;
+                        b.bridge_enabled = false;
+                    });
+                }
             }
+
             if let Some(path) = session_path {
                 match pi.switch_session(path).await {
                     Ok(true) => {
-                        pi.stop().await?;
+                        let _ = pi.stop().await;
+                        if let Some(ref tok) = instance_token {
+                            pool.remove_token(tok);
+                        }
                         return Err("切换会话被扩展取消".into());
                     }
                     Ok(false) => {}
                     Err(e) => {
-                        pi.stop().await?;
+                        let _ = pi.stop().await;
+                        if let Some(ref tok) = instance_token {
+                            pool.remove_token(tok);
+                        }
                         return Err(format!("加载会话失败: {e}"));
                     }
                 }
@@ -204,33 +217,58 @@ async fn start_session(
 
             let runtime = AgentRuntime::Pi(pi);
             let capabilities = runtime.capabilities();
+            let slot = Arc::new(SessionSlot {
+                session_id: session_id.clone(),
+                runtime_id,
+                instance_token,
+                agent_kind: AgentKind::Pi,
+                cwd: cwd.clone(),
+                role: SessionRole::UserPrimary,
+                runtime: Arc::new(Mutex::new(runtime)),
+                busy: AtomicBool::new(false),
+                last_active: std::sync::RwLock::new(Instant::now()),
+                active_cancel: std::sync::Mutex::new(None),
+                codex_thread_id: None,
+            });
+            let victims = pool.insert_slot_and_plan_eviction(slot);
+            stop_evicted_slots(&app, victims).await;
 
-            // 阶段 3 (锁内, 快速): 入池 + LRU 淘汰
-            {
-                let mut guard = state.lock().await;
-                guard.runtimes.insert(session_id.clone(), runtime);
-                guard.touch(&session_id);
-                guard.evict_lru(&app).await;
-            }
-
-            // 后台预热同 cwd 的下一个 PI 实例
+            // 后台预热同 cwd 的下一个 PI 实例（同样带内置控制扩展与独立 Token，复用即秒切）
             if let Some(epoch) = warm_epoch {
-                let state2 = state.inner().clone();
+                let pool2 = Arc::clone(pool);
                 let cwd2 = cwd.clone();
-                let app2 = app.clone();
-                let warm_sid = format!(
-                    "warm_{}",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_err(|e| e.to_string())?
-                        .as_millis()
-                );
+                let warm_sid = format!("warm_{}", now_ms());
+                let warm_tok = generate_instance_token();
                 tauri::async_runtime::spawn(async move {
-                    let rt =
-                        PiBackend::spawn(app2, warm_sid, cwd2.clone(), None, None, pi_override)
-                            .await;
-                    let mut guard = state2.lock().await;
-                    guard.pi_warm.finish_warming(cwd2, epoch, rt);
+                    pool2.register_token(
+                        warm_tok.clone(),
+                        TokenBinding {
+                            runtime_id: format!("rt_{warm_sid}"),
+                            session_id: warm_sid.clone(),
+                            agent_kind: AgentKind::Pi,
+                            cwd: cwd2.clone(),
+                            role: SessionRole::UserPrimary,
+                            access_mode: AccessMode::ReadWrite,
+                            confine_to_cwd: false,
+                            bridge_enabled: false,
+                        },
+                    );
+                    let opts = SpawnOptions {
+                        access_mode: AccessMode::ReadWrite,
+                        ephemeral: false,
+                        confine_to_cwd: false,
+                        bridge_url: pool2.bridge_base_url(),
+                        instance_token: Some(warm_tok.clone()),
+                        ..Default::default()
+                    };
+                    let sink = pool2.event_hub.sink(warm_sid);
+                    let rt = PiBackend::spawn(sink, cwd2.clone(), None, None, pi_override, opts).await;
+                    let ok = rt.is_ok();
+                    let mut warm = pool2.pi_warm.lock().await;
+                    warm.finish_warming(cwd2, epoch, rt);
+                    if !ok {
+                        pool2.remove_token(&warm_tok);
+                    }
                 });
             }
 
@@ -256,25 +294,36 @@ async fn start_session(
                 None => (Vec::new(), None),
             };
             let mode = permission_mode.unwrap_or_else(|| cfg.claude_default_permission_mode.clone());
+            let sink = pool.event_hub.sink(session_id.clone());
             let claude = ClaudeBackend::spawn(
-                app.clone(),
-                session_id.clone(),
+                sink,
                 cwd.clone(),
                 model,
                 Some(mode.clone()),
                 resume_id,
                 session_path,
                 cfg.claude_path.clone(),
+                SpawnOptions::default(),
             )
             .await?;
             let runtime = AgentRuntime::Claude(claude);
             let capabilities = runtime.capabilities();
-            {
-                let mut guard = state.lock().await;
-                guard.runtimes.insert(session_id.clone(), runtime);
-                guard.touch(&session_id);
-                guard.evict_lru(&app).await;
-            }
+            let slot = Arc::new(SessionSlot {
+                session_id: session_id.clone(),
+                runtime_id,
+                instance_token: None,
+                agent_kind: AgentKind::Claude,
+                cwd,
+                role: SessionRole::UserPrimary,
+                runtime: Arc::new(Mutex::new(runtime)),
+                busy: AtomicBool::new(false),
+                last_active: std::sync::RwLock::new(Instant::now()),
+                active_cancel: std::sync::Mutex::new(None),
+                codex_thread_id: None,
+            });
+            let victims = pool.insert_slot_and_plan_eviction(slot);
+            stop_evicted_slots(&app, victims).await;
+
             let initial_plan = backends::plan::derive_active_plan_from_entries(&entries);
             Ok(serde_json::json!({
                 "sessionId": session_id,
@@ -286,12 +335,13 @@ async fn start_session(
             }))
         }
         AgentKind::Agy => {
+            let sink = pool.event_hub.sink(session_id.clone());
             let mut acp = AcpBackend::spawn(
-                app.clone(),
-                session_id.clone(),
+                sink,
                 cwd.clone(),
                 AcpLaunchSpec::agy(cfg.agy_path.clone()),
                 session_path,
+                SpawnOptions::default(),
             )
             .await?;
             let entries = acp.take_initial_entries();
@@ -304,12 +354,22 @@ async fn start_session(
             if !live_modes.is_empty() {
                 capabilities.permission_modes = live_modes;
             }
-            {
-                let mut guard = state.lock().await;
-                guard.runtimes.insert(session_id.clone(), runtime);
-                guard.touch(&session_id);
-                guard.evict_lru(&app).await;
-            }
+            let slot = Arc::new(SessionSlot {
+                session_id: session_id.clone(),
+                runtime_id,
+                instance_token: None,
+                agent_kind: AgentKind::Agy,
+                cwd,
+                role: SessionRole::UserPrimary,
+                runtime: Arc::new(Mutex::new(runtime)),
+                busy: AtomicBool::new(false),
+                last_active: std::sync::RwLock::new(Instant::now()),
+                active_cancel: std::sync::Mutex::new(None),
+                codex_thread_id: None,
+            });
+            let victims = pool.insert_slot_and_plan_eviction(slot);
+            stop_evicted_slots(&app, victims).await;
+
             Ok(serde_json::json!({
                 "sessionId": session_id,
                 "agentKind": kind,
@@ -325,31 +385,50 @@ async fn start_session(
                 .as_deref()
                 .and_then(backends::codex::history::extract_codex_thread_id);
 
+            // 编排登记表拦截：若该 Codex 线程归属群聊成员，禁止从单聊入口抢占写锁
+            if let Some(rec) = global_registry().matches_native_session(
+                AgentKind::Codex,
+                resume_tid.as_deref(),
+                session_path.as_deref(),
+            ) {
+                if rec.role == OrchestratedKind::RoomMember {
+                    return Err(format!(
+                        "该 Codex 会话归属于群聊房间 ({})，请直接在对应群聊中对话，避免抢占写锁",
+                        rec.owner_id
+                    ));
+                }
+            }
+
             // 阶段 1 (锁内, 快速): 摘除池中占着同一 threadId 或同 sessionId 的旧 Codex runtime
-            let conflicting = {
-                let mut guard = state.lock().await;
-                guard.take_conflicting_codex(&session_id, resume_tid.as_deref())
-            };
+            let conflicting = pool.take_conflicting_codex(&session_id, resume_tid.as_deref())?;
             // 阶段 1.5 (锁外): 先停止旧进程释放 `~/.codex/thread-writer-locks/` 写锁, 再拉起新进程
-            for (old_sid, mut old_rt) in conflicting {
-                let _ = old_rt.stop().await;
-                if old_sid != session_id {
-                    let _ = app.emit("session_evicted", serde_json::json!({ "sessionId": old_sid }));
+            for old_slot in conflicting {
+                {
+                    let mut old_rt = old_slot.runtime.lock().await;
+                    let _ = old_rt.stop().await;
+                }
+                if old_slot.session_id != session_id {
+                    let _ = app.emit(
+                        "session_evicted",
+                        serde_json::json!({ "sessionId": old_slot.session_id }),
+                    );
                 }
             }
 
             let mode =
                 permission_mode.unwrap_or_else(|| cfg.codex_default_permission_mode.clone());
+            let sink = pool.event_hub.sink(session_id.clone());
             let mut codex = CodexBackend::spawn(
-                app.clone(),
-                session_id.clone(),
+                sink,
                 cwd.clone(),
                 model,
                 Some(mode),
                 session_path,
                 cfg.codex_path.clone(),
+                SpawnOptions::default(),
             )
             .await?;
+            let tid = codex.thread_id().to_string();
             let entries = codex.take_initial_entries();
             let initial_plan = codex.take_initial_plan();
             let migration_notice = codex.take_migration_notice();
@@ -357,12 +436,22 @@ async fn start_session(
             let current_mode = codex.current_permission_mode().await;
             let runtime = AgentRuntime::Codex(codex);
             let capabilities = runtime.capabilities();
-            {
-                let mut guard = state.lock().await;
-                guard.runtimes.insert(session_id.clone(), runtime);
-                guard.touch(&session_id);
-                guard.evict_lru(&app).await;
-            }
+            let slot = Arc::new(SessionSlot {
+                session_id: session_id.clone(),
+                runtime_id,
+                instance_token: None,
+                agent_kind: AgentKind::Codex,
+                cwd,
+                role: SessionRole::UserPrimary,
+                runtime: Arc::new(Mutex::new(runtime)),
+                busy: AtomicBool::new(false),
+                last_active: std::sync::RwLock::new(Instant::now()),
+                active_cancel: std::sync::Mutex::new(None),
+                codex_thread_id: Some(tid),
+            });
+            let victims = pool.insert_slot_and_plan_eviction(slot);
+            stop_evicted_slots(&app, victims).await;
+
             Ok(serde_json::json!({
                 "sessionId": session_id,
                 "agentKind": kind,
@@ -377,6 +466,84 @@ async fn start_session(
     }
 }
 
+/// 场景 2a：用户在私聊中显式召唤另一款 Agent 做只读第二意见审查（零 CLI 工具注入）。
+/// 立即返回 `{ callId }`，实际执行异步推进并通过 `bridge_event` + `agent_event`（隐藏会话）实时回报。
+#[tauri::command]
+async fn summon_agent(
+    app: tauri::AppHandle,
+    state: State<'_, SharedRuntime>,
+    owner_session_id: String,
+    target_kind: AgentKind,
+    prompt: String,
+    model: Option<String>,
+    timeout_sec: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return Err("召唤内容不能为空".into());
+    }
+    let owner_slot = state
+        .get_slot(&owner_session_id)
+        .ok_or_else(|| "主会话不存在或已关闭".to_string())?;
+    let cwd = owner_slot.cwd.clone();
+    let caller_kind = owner_slot.agent_kind;
+
+    let call_id = format!("sum_{}_{}", now_ms(), &generate_instance_token()[..8]);
+    let cancel_token = CancellationToken::new();
+    let req = InvokeRequest {
+        call_id: call_id.clone(),
+        invoke_kind: "summon".into(),
+        owner_session_id: owner_session_id.clone(),
+        caller_kind,
+        target_kind,
+        cwd,
+        prompt: trimmed.to_string(),
+        access_mode: AccessMode::ReadOnly,
+        model,
+        depth: 1,
+        session_chain: vec![owner_session_id.clone()],
+        tool_call_id: None,
+        timeout_sec: timeout_sec.unwrap_or(180).clamp(15, 600),
+        claude_max_budget_usd: Some(0.5),
+        cancel_token,
+        emit_bridge_events: true,
+    };
+
+    let pool = Arc::clone(state.inner());
+    let app_clone = app.clone();
+    let call_id_ret = call_id.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = invoke_agent(&app_clone, &pool, req).await {
+            let _ = app_clone.emit(
+                "bridge_event",
+                serde_json::json!({
+                    "type": "call_finished",
+                    "callId": call_id,
+                    "kind": "summon",
+                    "ownerSessionId": owner_session_id,
+                    "workerSessionId": "",
+                    "targetKind": target_kind,
+                    "status": "error",
+                    "reply": "",
+                    "truncated": false,
+                    "toolSummary": [],
+                    "usage": null,
+                    "durationMs": 0,
+                    "error": err,
+                }),
+            );
+        }
+    });
+
+    Ok(serde_json::json!({ "callId": call_id_ret }))
+}
+
+/// 取消指定 `callId` 的显式召唤或桥接调用。
+#[tauri::command]
+fn cancel_summon(state: State<'_, SharedRuntime>, call_id: String) -> bool {
+    state.cancel_call(&call_id)
+}
+
 #[tauri::command]
 async fn send_prompt(
     state: State<'_, SharedRuntime>,
@@ -384,17 +551,18 @@ async fn send_prompt(
     message: String,
     images: Option<Vec<serde_json::Value>>,
 ) -> Result<serde_json::Value, String> {
-    let mut guard = state.lock().await;
-    guard.touch(&session_id);
-    let runtime = guard.runtimes.get_mut(&session_id).ok_or("session 不存在")?;
-    runtime.send_prompt(message, images).await
+    let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
+    let mut rt = slot.runtime.lock().await;
+    rt.send_prompt(message, images).await
 }
 
 #[tauri::command]
 async fn abort_session(state: State<'_, SharedRuntime>, session_id: String) -> Result<(), String> {
-    let mut guard = state.lock().await;
-    let runtime = guard.runtimes.get_mut(&session_id).ok_or("session 不存在")?;
-    runtime.abort().await
+    // 级联中止该主会话派生的全部在途召唤/桥接调用
+    let _ = state.cancel_children_of(&session_id);
+    let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
+    let mut rt = slot.runtime.lock().await;
+    rt.abort().await
 }
 
 #[tauri::command]
@@ -404,10 +572,9 @@ async fn send_steer(
     message: String,
     images: Option<Vec<serde_json::Value>>,
 ) -> Result<(), String> {
-    let mut guard = state.lock().await;
-    guard.touch(&session_id);
-    let runtime = guard.runtimes.get_mut(&session_id).ok_or("session 不存在")?;
-    runtime.steer(message, images).await
+    let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
+    let mut rt = slot.runtime.lock().await;
+    rt.steer(message, images).await
 }
 
 #[tauri::command]
@@ -417,17 +584,21 @@ async fn send_follow_up(
     message: String,
     images: Option<Vec<serde_json::Value>>,
 ) -> Result<(), String> {
-    let mut guard = state.lock().await;
-    guard.touch(&session_id);
-    let runtime = guard.runtimes.get_mut(&session_id).ok_or("session 不存在")?;
-    runtime.follow_up(message, images).await
+    let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
+    let mut rt = slot.runtime.lock().await;
+    rt.follow_up(message, images).await
 }
 
 #[tauri::command]
 async fn stop_session(state: State<'_, SharedRuntime>, session_id: String) -> Result<(), String> {
-    let mut guard = state.lock().await;
-    if let Some(mut rt) = guard.runtimes.remove(&session_id) {
-        guard.last_active.remove(&session_id);
+    let _ = state.cancel_children_of(&session_id);
+    let child_workers = state.take_workers_of_owner(&session_id);
+    for w in child_workers {
+        let mut rt = w.runtime.lock().await;
+        let _ = rt.stop().await;
+    }
+    if let Some(slot) = state.remove_slot(&session_id) {
+        let mut rt = slot.runtime.lock().await;
         rt.stop().await?;
     }
     Ok(())
@@ -436,77 +607,109 @@ async fn stop_session(state: State<'_, SharedRuntime>, session_id: String) -> Re
 // --- 模型与思考级别控制 (带 sessionId) ---
 
 #[tauri::command]
-async fn get_state(state: State<'_, SharedRuntime>, session_id: String) -> Result<serde_json::Value, String> {
-    let mut guard = state.lock().await;
-    let runtime = guard.runtimes.get_mut(&session_id).ok_or("session 不存在")?;
-    runtime.get_state().await
+async fn get_state(
+    state: State<'_, SharedRuntime>,
+    session_id: String,
+) -> Result<serde_json::Value, String> {
+    let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
+    let mut rt = slot.runtime.lock().await;
+    rt.get_state().await
 }
 
 #[tauri::command]
-async fn get_available_models(state: State<'_, SharedRuntime>, session_id: String) -> Result<serde_json::Value, String> {
-    let mut guard = state.lock().await;
-    let runtime = guard.runtimes.get_mut(&session_id).ok_or("session 不存在")?;
-    runtime.get_available_models().await
+async fn get_available_models(
+    state: State<'_, SharedRuntime>,
+    session_id: String,
+) -> Result<serde_json::Value, String> {
+    let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
+    let mut rt = slot.runtime.lock().await;
+    rt.get_available_models().await
 }
 
 #[tauri::command]
-async fn set_model(state: State<'_, SharedRuntime>, session_id: String, provider: String, model_id: String) -> Result<serde_json::Value, String> {
-    let mut guard = state.lock().await;
-    let runtime = guard.runtimes.get_mut(&session_id).ok_or("session 不存在")?;
-    runtime.set_model(provider, model_id).await
+async fn set_model(
+    state: State<'_, SharedRuntime>,
+    session_id: String,
+    provider: String,
+    model_id: String,
+) -> Result<serde_json::Value, String> {
+    let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
+    let mut rt = slot.runtime.lock().await;
+    rt.set_model(provider, model_id).await
 }
 
 #[tauri::command]
-async fn cycle_model(state: State<'_, SharedRuntime>, session_id: String) -> Result<serde_json::Value, String> {
-    let mut guard = state.lock().await;
-    let runtime = guard.runtimes.get_mut(&session_id).ok_or("session 不存在")?;
-    runtime.cycle_model().await
+async fn cycle_model(
+    state: State<'_, SharedRuntime>,
+    session_id: String,
+) -> Result<serde_json::Value, String> {
+    let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
+    let mut rt = slot.runtime.lock().await;
+    rt.cycle_model().await
 }
 
 #[tauri::command]
-async fn set_thinking_level(state: State<'_, SharedRuntime>, session_id: String, level: String) -> Result<serde_json::Value, String> {
-    let mut guard = state.lock().await;
-    let runtime = guard.runtimes.get_mut(&session_id).ok_or("session 不存在")?;
-    runtime.set_thinking_level(level).await
+async fn set_thinking_level(
+    state: State<'_, SharedRuntime>,
+    session_id: String,
+    level: String,
+) -> Result<serde_json::Value, String> {
+    let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
+    let mut rt = slot.runtime.lock().await;
+    rt.set_thinking_level(level).await
 }
 
 #[tauri::command]
-async fn cycle_thinking_level(state: State<'_, SharedRuntime>, session_id: String) -> Result<serde_json::Value, String> {
-    let mut guard = state.lock().await;
-    let runtime = guard.runtimes.get_mut(&session_id).ok_or("session 不存在")?;
-    runtime.cycle_thinking_level().await
+async fn cycle_thinking_level(
+    state: State<'_, SharedRuntime>,
+    session_id: String,
+) -> Result<serde_json::Value, String> {
+    let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
+    let mut rt = slot.runtime.lock().await;
+    rt.cycle_thinking_level().await
 }
 
 #[tauri::command]
-async fn get_available_thinking_levels(state: State<'_, SharedRuntime>, session_id: String) -> Result<serde_json::Value, String> {
-    let mut guard = state.lock().await;
-    let runtime = guard.runtimes.get_mut(&session_id).ok_or("session 不存在")?;
-    runtime.get_available_thinking_levels().await
+async fn get_available_thinking_levels(
+    state: State<'_, SharedRuntime>,
+    session_id: String,
+) -> Result<serde_json::Value, String> {
+    let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
+    let mut rt = slot.runtime.lock().await;
+    rt.get_available_thinking_levels().await
 }
 
 // --- 会话切换后加载 (历史/统计/重命名) ---
 
 #[tauri::command]
-async fn get_entries(state: State<'_, SharedRuntime>, session_id: String) -> Result<serde_json::Value, String> {
-    let mut guard = state.lock().await;
-    guard.touch(&session_id);
-    let runtime = guard.runtimes.get_mut(&session_id).ok_or("session 不存在")?;
-    runtime.get_entries().await
+async fn get_entries(
+    state: State<'_, SharedRuntime>,
+    session_id: String,
+) -> Result<serde_json::Value, String> {
+    let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
+    let mut rt = slot.runtime.lock().await;
+    rt.get_entries().await
 }
 
 #[tauri::command]
-async fn get_session_stats(state: State<'_, SharedRuntime>, session_id: String) -> Result<serde_json::Value, String> {
-    let mut guard = state.lock().await;
-    guard.touch(&session_id);
-    let runtime = guard.runtimes.get_mut(&session_id).ok_or("session 不存在")?;
-    runtime.get_session_stats().await
+async fn get_session_stats(
+    state: State<'_, SharedRuntime>,
+    session_id: String,
+) -> Result<serde_json::Value, String> {
+    let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
+    let mut rt = slot.runtime.lock().await;
+    rt.get_session_stats().await
 }
 
 #[tauri::command]
-async fn set_session_name(state: State<'_, SharedRuntime>, session_id: String, name: String) -> Result<(), String> {
-    let mut guard = state.lock().await;
-    let runtime = guard.runtimes.get_mut(&session_id).ok_or("session 不存在")?;
-    runtime.set_session_name(name).await
+async fn set_session_name(
+    state: State<'_, SharedRuntime>,
+    session_id: String,
+    name: String,
+) -> Result<(), String> {
+    let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
+    let mut rt = slot.runtime.lock().await;
+    rt.set_session_name(name).await
 }
 
 // --- extension_ui_request 响应 ---
@@ -518,13 +721,12 @@ async fn send_extension_ui_response(
     id: String,
     payload: serde_json::Value,
 ) -> Result<(), String> {
-    let mut guard = state.lock().await;
-    guard.touch(&session_id);
-    let runtime = guard.runtimes.get_mut(&session_id).ok_or("session 不存在")?;
-    runtime.send_extension_ui_response(id, payload).await
+    let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
+    let mut rt = slot.runtime.lock().await;
+    rt.send_extension_ui_response(id, payload).await
 }
 
-/// 跨 Agent 统一提问引导回复响应 (Claude `AskUserQuestion` / Pi `extension_ui_request` / 未来 ACP & Codex 共用)
+/// 跨 Agent 统一提问引导回复响应 (Claude `AskUserQuestion` / Pi `extension_ui_request` / ACP & Codex 共用)
 #[tauri::command]
 async fn respond_user_prompt(
     state: State<'_, SharedRuntime>,
@@ -532,13 +734,12 @@ async fn respond_user_prompt(
     request_id: String,
     response: UserPromptResponse,
 ) -> Result<(), String> {
-    let mut guard = state.lock().await;
-    guard.touch(&session_id);
-    let runtime = guard.runtimes.get_mut(&session_id).ok_or("session 不存在")?;
-    runtime.respond_user_prompt(request_id, response).await
+    let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
+    let mut rt = slot.runtime.lock().await;
+    rt.respond_user_prompt(request_id, response).await
 }
 
-/// 统一工具权限审批响应 (Claude Code `can_use_tool` / ACP `session/request_permission` 共用)
+/// 统一工具权限审批响应 (Claude Code `can_use_tool` / ACP `session/request_permission` / Codex 共用)
 #[tauri::command]
 async fn respond_permission(
     state: State<'_, SharedRuntime>,
@@ -548,35 +749,35 @@ async fn respond_permission(
     reason: Option<String>,
     option_id: Option<String>,
 ) -> Result<(), String> {
-    let mut guard = state.lock().await;
-    guard.touch(&session_id);
-    let runtime = guard.runtimes.get_mut(&session_id).ok_or("session 不存在")?;
-    runtime
-        .respond_permission(request_id, allow, reason, option_id)
+    let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
+    let mut rt = slot.runtime.lock().await;
+    rt.respond_permission(request_id, allow, reason, option_id)
         .await
 }
 
-/// 运行中一键切换权限模式 (如 Claude Code: auto / manual / acceptEdits / plan / dontAsk / bypassPermissions)
+/// 运行中一键切换权限模式 (Claude / ACP / Codex)
 #[tauri::command]
 async fn set_permission_mode(
     state: State<'_, SharedRuntime>,
     session_id: String,
     mode: String,
 ) -> Result<serde_json::Value, String> {
-    let mut guard = state.lock().await;
-    guard.touch(&session_id);
-    let runtime = guard.runtimes.get_mut(&session_id).ok_or("session 不存在")?;
-    runtime.set_permission_mode(mode).await
+    let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
+    let mut rt = slot.runtime.lock().await;
+    rt.set_permission_mode(mode).await
 }
 
 /// 动态拉取可透传的 /命令 候选, 无活跃会话时返回空列表而非报错
 #[tauri::command]
-async fn get_commands(state: State<'_, SharedRuntime>, session_id: String) -> Result<serde_json::Value, String> {
-    let mut guard = state.lock().await;
-    match guard.runtimes.get_mut(&session_id) {
-        Some(runtime) => runtime.get_commands().await,
-        None => Ok(serde_json::json!({ "commands": [] })),
-    }
+async fn get_commands(
+    state: State<'_, SharedRuntime>,
+    session_id: String,
+) -> Result<serde_json::Value, String> {
+    let Some(slot) = state.get_slot(&session_id) else {
+        return Ok(serde_json::json!({ "commands": [] }));
+    };
+    let mut rt = slot.runtime.lock().await;
+    rt.get_commands().await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -585,8 +786,36 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
-        .manage(Arc::new(Mutex::new(RuntimePool::new())) as SharedRuntime)
-        .setup(|_app| {
+        .setup(|app| {
+            let hub = Arc::new(AgentEventHub::new(app.handle().clone()));
+            let pool: SharedRuntime = Arc::new(RuntimePool::new(hub));
+            app.manage(Arc::clone(&pool));
+
+            // 1. 拉起本地 127.0.0.1:0 控制面（供 Pi 控制扩展拉取策略及后续 Bridge 工具调用）
+            let pool_for_srv = Arc::clone(&pool);
+            tauri::async_runtime::spawn(async move {
+                match bridge::server::start_bridge_server(pool_for_srv, None).await {
+                    Ok(h) => eprintln!("[bridge_server] 监听就绪: {}", h.base_url),
+                    Err(e) => eprintln!("[bridge_server] 启动失败: {e}"),
+                }
+            });
+
+            // 2. 定时回收空闲超 4 分钟的桥接 Worker 释放内存
+            let pool_for_reaper = Arc::clone(&pool);
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(60));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    let idle = pool_for_reaper.take_idle_workers(IDLE_WORKER_TTL);
+                    for slot in idle {
+                        let mut rt = slot.runtime.lock().await;
+                        let _ = rt.stop().await;
+                    }
+                }
+            });
+
+            // 3. 预热 Token 统计索引
             std::thread::Builder::new()
                 .name("token-index-prewarm".into())
                 .spawn(|| {
@@ -602,6 +831,7 @@ pub fn run() {
             agents_config::read_agents_config, agents_config::write_agents_config,
             start_session, send_prompt, abort_session, stop_session,
             send_steer, send_follow_up,
+            summon_agent, cancel_summon, list_runtime_budget, reclaim_idle_workers,
             get_state, get_available_models, set_model, cycle_model,
             set_thinking_level, cycle_thinking_level, get_available_thinking_levels,
             get_entries, get_session_stats, set_session_name,
@@ -634,72 +864,13 @@ pub fn run() {
                     return;
                 }
                 if let Some(state) = window.app_handle().try_state::<SharedRuntime>() {
-                    let state = state.inner().clone();
+                    let pool = Arc::clone(state.inner());
                     tauri::async_runtime::spawn(async move {
-                        let mut guard = state.lock().await;
-                        guard.stop_all().await;
+                        pool.stop_all().await;
                     });
                 }
             }
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
-}
-
-/// 计算 `RuntimePool` 中与目标 Codex 会话冲突的旧 session_id 列表：
-/// 命中同 `session_id`，或命中正在持有同一 `thread_id`（忽略 ASCII 大小写）的 Codex runtime。
-fn find_conflicting_codex_keys<'a, I>(
-    entries: I,
-    target_session_id: &str,
-    target_thread_id: Option<&str>,
-) -> Vec<String>
-where
-    I: IntoIterator<Item = (&'a str, Option<&'a str>)>,
-{
-    let needle_tid = target_thread_id.map(str::trim).filter(|s| !s.is_empty());
-    entries
-        .into_iter()
-        .filter_map(|(sid, existing_tid)| {
-            let same_session = sid == target_session_id;
-            let same_thread = match (needle_tid, existing_tid) {
-                (Some(want), Some(have)) => have.eq_ignore_ascii_case(want),
-                _ => false,
-            };
-            (same_session || same_thread).then(|| sid.to_string())
-        })
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn finds_conflicting_codex_keys_by_thread_id_and_session_id() {
-        let pool = vec![
-            ("sess_pi", None),
-            ("sess_cdx_1", Some("01a20b8e-bd7e-7da0-99ef-4f8df96339ff")),
-            ("sess_cdx_2", Some("01a20cac-fb3e-75f2-9fc9-83eb16694209")),
-        ];
-
-        // HMR / 刷新后用新 sessionId 重新打开同一历史线程 -> 命中旧 Codex runtime
-        let hits = find_conflicting_codex_keys(
-            pool.iter().copied(),
-            "sess_new",
-            Some("01A20B8E-BD7E-7DA0-99EF-4F8DF96339FF"),
-        );
-        assert_eq!(hits, vec!["sess_cdx_1"]);
-
-        // 同 sessionId 重连且新建无 target_thread_id -> 命中原条目防覆盖泄漏
-        let hits = find_conflicting_codex_keys(pool.iter().copied(), "sess_cdx_2", None);
-        assert_eq!(hits, vec!["sess_cdx_2"]);
-
-        // 不冲突的新线程与非 Codex runtime 不被误摘除
-        let hits = find_conflicting_codex_keys(
-            pool.iter().copied(),
-            "sess_brand_new",
-            Some("019eab82-76d3-7643-9725-3adc5296a011"),
-        );
-        assert!(hits.is_empty());
-    }
 }

@@ -188,10 +188,45 @@ fn apply_system_proxy_env(cmd: &mut Command) {
     }
 }
 
+/// 将回环地址 (`localhost`, `127.0.0.1`, `::1`) 无条件合并入已有 `NO_PROXY` / `no_proxy` 值中：
+/// 即使宿主进程已经显式配置了 `HTTP_PROXY` 或不含回环地址的 `NO_PROXY`，也保证本地 Bridge 直连不被代理劫持。
+pub fn merge_loopback_no_proxy(existing: Option<&str>) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    if let Some(raw) = existing {
+        for item in raw.split([',', ';']) {
+            let s = item.trim();
+            if !s.is_empty() && !entries.iter().any(|e| e.eq_ignore_ascii_case(s)) {
+                entries.push(s.to_string());
+            }
+        }
+    }
+    for required in ["localhost", "127.0.0.1", "::1"] {
+        if !entries.iter().any(|e| e.eq_ignore_ascii_case(required)) {
+            entries.push(required.to_string());
+        }
+    }
+    entries.join(",")
+}
+
+/// 为子进程无条件注入含回环地址的 `NO_PROXY` 与 `no_proxy`（大小写双写以兼容 Go/Node/Rust/Python 客户端）。
+pub fn ensure_loopback_no_proxy(cmd: &mut Command) {
+    let existing = std::env::var("NO_PROXY")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("no_proxy")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        });
+    let merged = merge_loopback_no_proxy(existing.as_deref());
+    cmd.env("NO_PROXY", &merged);
+    cmd.env("no_proxy", &merged);
+}
+
 /// 构造常驻 CLI 子进程命令 (用于 Agent sidecar)。
 /// Windows 下经 `cmd /c <program> ...` 启动 (兼容 `.ps1` / `.cmd` / `.exe` shim),
 /// 并同时设置 `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW` 以便后续 `taskkill /T` 杀树且不弹黑窗,
-/// 且在未显式配置代理环境变量时自动补齐 Windows 系统代理。
+/// 在未显式配置代理环境变量时自动补齐 Windows 系统代理, 并无条件确保 `NO_PROXY`/`no_proxy` 包含回环地址。
 pub fn build_cli_command(program: &str, args: &[&str]) -> Command {
     #[cfg(windows)]
     {
@@ -202,6 +237,7 @@ pub fn build_cli_command(program: &str, args: &[&str]) -> Command {
         }
         cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
         apply_system_proxy_env(&mut cmd);
+        ensure_loopback_no_proxy(&mut cmd);
         cmd
     }
     #[cfg(not(windows))]
@@ -210,6 +246,7 @@ pub fn build_cli_command(program: &str, args: &[&str]) -> Command {
         for arg in args {
             cmd.arg(arg);
         }
+        ensure_loopback_no_proxy(&mut cmd);
         cmd
     }
 }
@@ -520,5 +557,19 @@ mod tests {
         assert_eq!(cfg.current_mode_id.as_deref(), Some("auto"));
 
         kill_process_tree(&mut child).await;
+    }
+
+    #[test]
+    fn merge_loopback_no_proxy_always_includes_loopback_addresses() {
+        assert_eq!(merge_loopback_no_proxy(None), "localhost,127.0.0.1,::1");
+        assert_eq!(
+            merge_loopback_no_proxy(Some("internal.corp,10.0.0.0/8")),
+            "internal.corp,10.0.0.0/8,localhost,127.0.0.1,::1"
+        );
+        // 去重且忽略大小写
+        assert_eq!(
+            merge_loopback_no_proxy(Some("LOCALHOST;example.com;127.0.0.1")),
+            "LOCALHOST,example.com,127.0.0.1,::1"
+        );
     }
 }

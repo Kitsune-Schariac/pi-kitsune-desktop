@@ -13,15 +13,17 @@ pub mod protocol;
 
 use crate::backends::plan::{PlanSnapshot, PlanTracker};
 use crate::backends::process::{build_cli_command, kill_process_tree, strip_newline};
-use crate::backends::{AgentKind, NotifyLevel, UnifiedEvent, UserPromptResponse};
+use crate::backends::{
+    AccessMode, AgentKind, NotifyLevel, SpawnOptions, UnifiedEvent, UserPromptResponse,
+};
+use crate::runtime::event_hub::EventSink;
 use protocol::{CodexApprovalKind, CodexModelEntry, CodexStreamTranslator, CodexTokenBreakdown};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{oneshot, Mutex};
@@ -125,16 +127,21 @@ impl CodexSessionStats {
 }
 
 pub struct CodexBackend {
-    app: AppHandle,
-    session_id: String,
+    sink: EventSink,
     cwd: String,
     thread_id: String,
+    thread_id_shared: Arc<Mutex<String>>,
     session_path: Arc<Mutex<Option<String>>>,
     models_catalog: Vec<CodexModelEntry>,
     current_model: Arc<Mutex<Option<String>>>,
     current_effort: Arc<Mutex<String>>,
     permission_mode: Arc<Mutex<String>>,
+    /// 强制只读 `sandbox: readOnly + approvalPolicy: never` 覆写（用于 consult Worker 与群聊并行只读轮次）
+    readonly_never: Arc<AtomicBool>,
     active_turn_id: Arc<Mutex<Option<String>>>,
+    /// 修复 `abort()` 在 `turn_id` 尚未到达时漏取消的竞态窗口：
+    /// 置位后一旦收到 `turn/started` 或 `turn/start` 响应即刻补发 `turn/interrupt`。
+    pending_interrupt: Arc<AtomicBool>,
     translator: Arc<Mutex<CodexStreamTranslator>>,
     stats: Arc<Mutex<CodexSessionStats>>,
     initial_entries: Vec<Value>,
@@ -173,13 +180,13 @@ fn effort_levels_for_model(catalog: &[CodexModelEntry], model_id: Option<&str>) 
 impl CodexBackend {
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn(
-        app: AppHandle,
-        session_id: String,
+        sink: EventSink,
         cwd: String,
         model: Option<String>,
         permission_mode: Option<String>,
         resume_session_path: Option<String>,
         cli_override: Option<String>,
+        opts: SpawnOptions,
     ) -> Result<Self, String> {
         let program = cli_override
             .as_deref()
@@ -187,11 +194,25 @@ impl CodexBackend {
             .unwrap_or("codex")
             .to_string();
 
-        let initial_mode = permission_mode
-            .filter(|m| protocol::CODEX_PERMISSION_MODES.contains(&m.as_str()))
-            .unwrap_or_else(|| "auto".to_string());
+        let is_readonly_never = opts.access_mode == AccessMode::ReadOnly;
+        let initial_mode = if is_readonly_never {
+            "read-only".to_string()
+        } else {
+            permission_mode
+                .filter(|m| protocol::CODEX_PERMISSION_MODES.contains(&m.as_str()))
+                .unwrap_or_else(|| "auto".to_string())
+        };
 
         let mut cmd = build_cli_command(&program, &["app-server", "--stdio"]);
+        for arg in &opts.codex_extra_config_args {
+            cmd.arg(arg);
+        }
+        if let Some(ref url) = opts.bridge_url {
+            cmd.env("KITSUNE_BRIDGE_URL", url);
+        }
+        if let Some(ref tok) = opts.instance_token {
+            cmd.env("KITSUNE_INSTANCE_TOKEN", tok);
+        }
         cmd.current_dir(&cwd);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -224,22 +245,28 @@ impl CodexBackend {
             Arc::new(Mutex::new(HashMap::new()));
         let prompts_for_reader = pending_prompts.clone();
         let req_counter = Arc::new(AtomicU64::new(1));
+        let id_counter = Arc::new(AtomicU64::new(1));
+        let id_counter_for_reader = id_counter.clone();
 
+        let thread_id_shared: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let thread_id_for_reader = thread_id_shared.clone();
         let session_path: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let session_path_for_reader = session_path.clone();
         let current_model: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(model.clone()));
         let current_effort: Arc<Mutex<String>> = Arc::new(Mutex::new("medium".to_string()));
         let permission_mode_arc: Arc<Mutex<String>> =
             Arc::new(Mutex::new(initial_mode.clone()));
+        let readonly_never = Arc::new(AtomicBool::new(is_readonly_never));
         let active_turn_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let active_turn_for_reader = active_turn_id.clone();
+        let pending_interrupt = Arc::new(AtomicBool::new(false));
+        let pending_interrupt_for_reader = pending_interrupt.clone();
         let translator = Arc::new(Mutex::new(CodexStreamTranslator::new()));
         let translator_for_reader = translator.clone();
         let stats = Arc::new(Mutex::new(CodexSessionStats::default()));
         let stats_for_reader = stats.clone();
 
-        let app_for_reader = app.clone();
-        let sid_for_reader = session_id.clone();
+        let sink_for_reader = sink.clone();
         let stdin_for_reader = stdin.clone();
 
         tokio::spawn(async move {
@@ -250,14 +277,10 @@ impl CodexBackend {
                 buf.clear();
                 match reader.read_until(b'\n', &mut buf).await {
                     Ok(0) => {
-                        let ev = UnifiedEvent::ProcessExit {
+                        sink_for_reader.emit(UnifiedEvent::ProcessExit {
                             agent_kind: AgentKind::Codex,
                             message: "Codex App Server 进程已退出".to_string(),
-                        };
-                        let _ = app_for_reader.emit(
-                            "agent_event",
-                            json!({ "sessionId": sid_for_reader, "event": ev }),
-                        );
+                        });
                         break;
                     }
                     Ok(_) => {
@@ -300,13 +323,9 @@ impl CodexBackend {
                                             .lock()
                                             .await
                                             .insert(key, id_val.clone());
-                                        let _ = app_for_reader.emit(
-                                            "agent_event",
-                                            json!({
-                                                "sessionId": sid_for_reader,
-                                                "event": UnifiedEvent::UserPrompt { request: prompt_req },
-                                            }),
-                                        );
+                                        sink_for_reader.emit(UnifiedEvent::UserPrompt {
+                                            request: prompt_req,
+                                        });
                                     } else {
                                         let reply = json!({
                                             "jsonrpc": "2.0",
@@ -332,13 +351,9 @@ impl CodexBackend {
                                             kind,
                                         },
                                     );
-                                    let _ = app_for_reader.emit(
-                                        "agent_event",
-                                        json!({
-                                            "sessionId": sid_for_reader,
-                                            "event": UnifiedEvent::PermissionRequest { request: payload },
-                                        }),
-                                    );
+                                    sink_for_reader.emit(UnifiedEvent::PermissionRequest {
+                                        request: payload,
+                                    });
                                 } else {
                                     // 未知反向请求立即返回标准 MethodNotFound，防止 app-server 永久挂起
                                     let err_resp = json!({
@@ -366,10 +381,39 @@ impl CodexBackend {
                                         {
                                             *active_turn_for_reader.lock().await =
                                                 Some(tid.to_string());
+                                            // 若启动窗口期内已触发 abort()，此刻立即补发 turn/interrupt
+                                            if pending_interrupt_for_reader
+                                                .swap(false, Ordering::SeqCst)
+                                            {
+                                                let thread_id = params
+                                                    .get("threadId")
+                                                    .and_then(|v| v.as_str())
+                                                    .map(str::to_string)
+                                                    .unwrap_or_default();
+                                                let thread_id = if thread_id.is_empty() {
+                                                    thread_id_for_reader.lock().await.clone()
+                                                } else {
+                                                    thread_id
+                                                };
+                                                if !thread_id.is_empty() {
+                                                    let intr_id = id_counter_for_reader
+                                                        .fetch_add(1, Ordering::SeqCst);
+                                                    let intr_frame =
+                                                        protocol::build_turn_interrupt_request(
+                                                            intr_id, &thread_id, tid,
+                                                        );
+                                                    let _ = write_frame_raw(
+                                                        &stdin_for_reader,
+                                                        &intr_frame,
+                                                    )
+                                                    .await;
+                                                }
+                                            }
                                         }
                                     }
                                     "turn/completed" => {
                                         *active_turn_for_reader.lock().await = None;
+                                        pending_interrupt_for_reader.store(false, Ordering::SeqCst);
                                         stats_for_reader.lock().await.assistant_messages += 1;
                                     }
                                     "thread/started" => {
@@ -383,18 +427,12 @@ impl CodexBackend {
                                             let mut sp = session_path_for_reader.lock().await;
                                             if sp.as_deref() != Some(p.as_str()) {
                                                 *sp = Some(p.clone());
-                                                let _ = app_for_reader.emit(
-                                                    "agent_event",
-                                                    json!({
-                                                        "sessionId": sid_for_reader,
-                                                        "event": UnifiedEvent::SessionMeta {
-                                                            session_path: Some(p),
-                                                            remote_session_id: None,
-                                                            model: None,
-                                                            permission_mode: None,
-                                                        }
-                                                    }),
-                                                );
+                                                sink_for_reader.emit(UnifiedEvent::SessionMeta {
+                                                    session_path: Some(p),
+                                                    remote_session_id: None,
+                                                    model: None,
+                                                    permission_mode: None,
+                                                });
                                             }
                                         }
                                     }
@@ -433,18 +471,9 @@ impl CodexBackend {
                                         } => tool_plan_tracker.ingest_tool_end(tool_call_id, result),
                                         _ => None,
                                     };
-                                    let _ = app_for_reader.emit(
-                                        "agent_event",
-                                        json!({ "sessionId": sid_for_reader, "event": ev }),
-                                    );
+                                    sink_for_reader.emit(ev);
                                     if let Some(plan) = extra_plan {
-                                        let _ = app_for_reader.emit(
-                                            "agent_event",
-                                            json!({
-                                                "sessionId": sid_for_reader,
-                                                "event": UnifiedEvent::PlanUpdate { plan }
-                                            }),
-                                        );
+                                        sink_for_reader.emit(UnifiedEvent::PlanUpdate { plan });
                                     }
                                 }
                             }
@@ -489,16 +518,18 @@ impl CodexBackend {
         }
 
         let mut backend = Self {
-            app,
-            session_id,
+            sink,
             cwd: cwd.clone(),
             thread_id: String::new(),
+            thread_id_shared,
             session_path,
             models_catalog: Vec::new(),
             current_model,
             current_effort,
             permission_mode: permission_mode_arc,
+            readonly_never,
             active_turn_id,
+            pending_interrupt,
             translator,
             stats,
             initial_entries: Vec::new(),
@@ -511,7 +542,7 @@ impl CodexBackend {
             pending_permissions,
             pending_prompts,
             stderr_tail,
-            id_counter: Arc::new(AtomicU64::new(1)),
+            id_counter,
         };
 
         // 握手 1: initialize
@@ -654,11 +685,15 @@ impl CodexBackend {
             }
         } else {
             let sid_req = backend.next_id();
-            let req = protocol::build_thread_start_request(
+            let req = protocol::build_thread_start_request_ext(
                 sid_req,
                 &cwd,
                 model.as_deref(),
                 &initial_mode,
+                opts.ephemeral,
+                is_readonly_never,
+                opts.codex_developer_instructions.as_deref(),
+                opts.codex_dynamic_tools.as_deref(),
             );
             match backend
                 .send_rpc_wait(req, sid_req, CODEX_SESSION_TIMEOUT_SECS)
@@ -696,6 +731,7 @@ impl CodexBackend {
             return Err(format!("Codex 会话响应缺少 thread.id{diag}"));
         };
         backend.thread_id = tid.clone();
+        *backend.thread_id_shared.lock().await = tid.clone();
 
         let resolved_path = thread_obj
             .get("path")
@@ -819,18 +855,12 @@ impl CodexBackend {
             backend.initial_plan = initial_plan;
         }
 
-        let _ = backend.app.emit(
-            "agent_event",
-            json!({
-                "sessionId": backend.session_id,
-                "event": UnifiedEvent::SessionMeta {
-                    session_path: resolved_path,
-                    remote_session_id: Some(tid),
-                    model: resolved_model,
-                    permission_mode: Some(resolved_mode),
-                }
-            }),
-        );
+        backend.sink.emit(UnifiedEvent::SessionMeta {
+            session_path: resolved_path,
+            remote_session_id: Some(tid),
+            model: resolved_model,
+            permission_mode: Some(resolved_mode),
+        });
 
         Ok(backend)
     }
@@ -899,31 +929,29 @@ impl CodexBackend {
         self.permission_mode.lock().await.clone()
     }
 
+    pub async fn set_readonly_override(&self, readonly: bool) {
+        self.readonly_never.store(readonly, Ordering::SeqCst);
+    }
+
     /// 异步非阻塞发起 `turn/start`:
-    /// 写完请求立即释放全局 `RuntimePool` 锁，由后台 task 检查 RPC 错误并让事件流自然收尾。
+    /// 写完请求立即释放每会话锁，由后台 task 检查 RPC 错误并让事件流自然收尾。
     pub async fn send_prompt(
         &mut self,
         message: String,
         images: Option<Vec<Value>>,
     ) -> Result<Value, String> {
+        self.pending_interrupt.store(false, Ordering::SeqCst);
         self.translator.lock().await.mark_prompt_dispatched();
-        let _ = self.app.emit(
-            "agent_event",
-            json!({ "sessionId": self.session_id, "event": UnifiedEvent::TurnStart }),
-        );
-        let _ = self.app.emit(
-            "agent_event",
-            json!({
-                "sessionId": self.session_id,
-                "event": UnifiedEvent::AssistantStart { message_id: None }
-            }),
-        );
+        self.sink.emit(UnifiedEvent::TurnStart);
+        self.sink
+            .emit(UnifiedEvent::AssistantStart { message_id: None });
 
         let model = self.current_model.lock().await.clone();
         let effort = self.current_effort.lock().await.clone();
         let mode = self.permission_mode.lock().await.clone();
+        let ro_never = self.readonly_never.load(Ordering::SeqCst);
         let req_id = self.next_id();
-        let frame = protocol::build_turn_start_request(
+        let frame = protocol::build_turn_start_request_ext(
             req_id,
             &self.thread_id,
             &message,
@@ -932,23 +960,24 @@ impl CodexBackend {
             model.as_deref(),
             Some(effort.as_str()),
             &mode,
+            ro_never,
         );
 
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(req_id, tx);
         if let Err(e) = self.write_frame(&frame).await {
             self.pending.lock().await.remove(&req_id);
-            let _ = self.app.emit(
-                "agent_event",
-                json!({ "sessionId": self.session_id, "event": UnifiedEvent::TurnSettled }),
-            );
+            self.sink.emit(UnifiedEvent::TurnSettled);
             return Err(e);
         }
         self.stats.lock().await.user_messages += 1;
 
-        let app = self.app.clone();
-        let sid = self.session_id.clone();
+        let sink = self.sink.clone();
         let active_turn = self.active_turn_id.clone();
+        let pending_interrupt = self.pending_interrupt.clone();
+        let stdin_clone = self.stdin.clone();
+        let thread_id = self.thread_id.clone();
+        let id_counter = self.id_counter.clone();
         tokio::spawn(async move {
             if let Ok(resp) = rx.await {
                 if let Some(err) = resp.get("error") {
@@ -956,21 +985,12 @@ impl CodexBackend {
                         .get("message")
                         .and_then(|v| v.as_str())
                         .unwrap_or("Codex turn/start 失败");
-                    let _ = app.emit(
-                        "agent_event",
-                        json!({
-                            "sessionId": sid,
-                            "event": UnifiedEvent::AssistantEnd {
-                                usage: None,
-                                stop_reason: Some("failed".into()),
-                                error_message: Some(msg.to_string()),
-                            }
-                        }),
-                    );
-                    let _ = app.emit(
-                        "agent_event",
-                        json!({ "sessionId": sid, "event": UnifiedEvent::TurnSettled }),
-                    );
+                    sink.emit(UnifiedEvent::AssistantEnd {
+                        usage: None,
+                        stop_reason: Some("failed".into()),
+                        error_message: Some(msg.to_string()),
+                    });
+                    sink.emit(UnifiedEvent::TurnSettled);
                 } else if let Some(tid) = resp
                     .get("result")
                     .and_then(|r| r.get("turn"))
@@ -978,6 +998,12 @@ impl CodexBackend {
                     .and_then(|v| v.as_str())
                 {
                     *active_turn.lock().await = Some(tid.to_string());
+                    if pending_interrupt.swap(false, Ordering::SeqCst) {
+                        let intr_id = id_counter.fetch_add(1, Ordering::SeqCst);
+                        let intr_frame =
+                            protocol::build_turn_interrupt_request(intr_id, &thread_id, tid);
+                        let _ = write_frame_raw(&stdin_clone, &intr_frame).await;
+                    }
                 }
             }
         });
@@ -1007,25 +1033,22 @@ impl CodexBackend {
             return Err(format!("Codex 插话失败: {msg}"));
         }
         let preview: String = message.trim().chars().take(60).collect();
-        let _ = self.app.emit(
-            "agent_event",
-            json!({
-                "sessionId": self.session_id,
-                "event": UnifiedEvent::Notice {
-                    id: None,
-                    notify_type: NotifyLevel::Info,
-                    message: format!("已向 Codex 发送插话指导: {preview}"),
-                    from_extension: false,
-                }
-            }),
-        );
+        self.sink.emit(UnifiedEvent::Notice {
+            id: None,
+            notify_type: NotifyLevel::Info,
+            message: format!("已向 Codex 发送插话指导: {preview}"),
+            from_extension: false,
+        });
         Ok(())
     }
 
     pub async fn abort(&mut self) -> Result<(), String> {
         let Some(turn_id) = self.active_turn_id.lock().await.clone() else {
+            // 修复启动窗口期竞态：`turn_id` 尚未到达时置位待取消，到达瞬间立即补发 `turn/interrupt`
+            self.pending_interrupt.store(true, Ordering::SeqCst);
             return Ok(());
         };
+        self.pending_interrupt.store(false, Ordering::SeqCst);
         let req_id = self.next_id();
         let frame = protocol::build_turn_interrupt_request(req_id, &self.thread_id, &turn_id);
         let _ = self.send_rpc_wait(frame, req_id, 8).await?;

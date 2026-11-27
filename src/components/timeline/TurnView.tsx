@@ -1,9 +1,11 @@
 import { memo, useEffect, useState } from "react";
-import { AlertTriangle, ChevronDown, Info, Sparkle, XCircle } from "lucide-react";
+import { AlertTriangle, ChevronDown, Info, Lock, Sparkle, Users, XCircle } from "lucide-react";
 import type { ChatEntry } from "../../store/session";
+import type { AgentDescriptor, AgentKind } from "../../lib/agent";
 import { isEmptyReply, pendingPhase } from "../../lib/timeline";
 import type { PendingPhase, TimelineItem, Turn } from "../../lib/timeline";
 import { Markdown } from "../Markdown";
+import { AgentBadge } from "../AgentBadge";
 import { StepGroup } from "./StepGroup";
 import { CopyButton } from "../ui";
 
@@ -18,6 +20,10 @@ interface TurnViewProps {
   revealSeq: number;
   /** 覆盖步骤点击 (缺省走全局 ui.openStep); 舰队子会话传入, 由面板就地展开详情 */
   onStepClick?: (entry: ChatEntry) => void;
+  /** 场景 2a：可显式只读召唤的其他已安装伙伴列表 */
+  summonPartners?: AgentDescriptor[];
+  /** 点击某条已完成回复上的「请 X 看看」回调 */
+  onSummonReply?: (targetKind: AgentKind, replyText: string) => void;
 }
 
 /**
@@ -37,6 +43,8 @@ export const TurnView = memo(function TurnView({
   selectedId,
   revealSeq,
   onStepClick,
+  summonPartners,
+  onSummonReply,
 }: TurnViewProps) {
   const prompt = turn.items[0]?.kind === "prompt" ? turn.items[0] : null;
   const rest = (prompt ? turn.items.slice(1) : turn.items).filter(
@@ -57,6 +65,8 @@ export const TurnView = memo(function TurnView({
                   entry={item.entry}
                   // 生成工具参数时正文已写完, 光标不再闪 (由下方「生成工具调用中」接手)
                   cursor={live && item.entry.id === streamingReplyId && !item.entry.draftingTool}
+                  summonPartners={summonPartners}
+                  onSummonReply={onSummonReply}
                 />
               );
             }
@@ -104,6 +114,7 @@ function sameTurnProps(a: TurnViewProps, b: TurnViewProps): boolean {
   if (a.streamingReplyId !== b.streamingReplyId) return false;
   if (a.selectedId !== b.selectedId || a.revealSeq !== b.revealSeq) return false;
   if (a.onStepClick !== b.onStepClick) return false;
+  if (a.summonPartners !== b.summonPartners || a.onSummonReply !== b.onSummonReply) return false;
   if (a.turn.id !== b.turn.id || a.turn.items.length !== b.turn.items.length) return false;
   return a.turn.items.every((item, i) => sameItem(item, b.turn.items[i]));
 }
@@ -124,7 +135,21 @@ const PromptView = memo(function PromptView({ entry }: { entry: ChatEntry }) {
  * AI 回复: 推理折叠 + Markdown 正文; 流式中末尾由 .streaming 的伪元素跟一个光标。
  * 空回复 (无正文无推理) 由 TurnView 过滤掉, 到这里至少有其一
  */
-const ReplyView = memo(function ReplyView({ entry, cursor }: { entry: ChatEntry; cursor: boolean }) {
+const ReplyView = memo(function ReplyView({
+  entry,
+  cursor,
+  summonPartners,
+  onSummonReply,
+}: {
+  entry: ChatEntry;
+  cursor: boolean;
+  summonPartners?: AgentDescriptor[];
+  onSummonReply?: (targetKind: AgentKind, replyText: string) => void;
+}) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const canSummon = Boolean(
+    entry.text && !cursor && onSummonReply && summonPartners && summonPartners.length > 0,
+  );
   return (
     <div className="ai-reply-wrap">
       {entry.thinking ? <ThinkingView text={entry.thinking} /> : null}
@@ -142,8 +167,49 @@ const ReplyView = memo(function ReplyView({ entry, cursor }: { entry: ChatEntry;
       ) : null}
       {/* 流式中不给复制: 内容还没写完, 复制到的是半截 */}
       {entry.text && !cursor && (
-        <div className="msg-actions -ml-1">
+        <div className="msg-actions -ml-1 flex items-center gap-1">
           <CopyButton text={entry.text} title="复制回复 (Markdown)" className="chat-copy" />
+          {canSummon && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setMenuOpen((v) => !v)}
+                className={`chat-copy inline-flex h-[26px] items-center gap-1 rounded-lg px-2 text-meta text-fg-3 transition-colors duration-fast ease-out hover:bg-hover hover:text-fg ${
+                  menuOpen ? "!opacity-100 bg-hover text-fg" : ""
+                }`}
+                title="请其他 Agent 只读审查这条回复并给出第二意见"
+                aria-expanded={menuOpen}
+              >
+                <Users className="h-3 w-3" />
+                <span>请伙伴看看</span>
+              </button>
+              {menuOpen && (
+                <>
+                  <div className="fixed inset-0 z-40" onClick={() => setMenuOpen(false)} />
+                  <div className="popover absolute bottom-full left-0 z-50 mb-1 w-52 p-1 view-in-soft">
+                    <div className="flex items-center gap-1 px-2 py-1 text-meta text-fg-4">
+                      <Lock className="h-3 w-3" />
+                      <span>选择伙伴（只读审查）</span>
+                    </div>
+                    {summonPartners!.map((p) => (
+                      <button
+                        key={p.kind}
+                        type="button"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onSummonReply?.(p.kind, entry.text ?? "");
+                        }}
+                        className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-label text-fg-2 transition-colors duration-fast ease-out hover:bg-hover hover:text-fg"
+                      >
+                        <AgentBadge kind={p.kind} size="sm" />
+                        <span className="truncate">{p.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>

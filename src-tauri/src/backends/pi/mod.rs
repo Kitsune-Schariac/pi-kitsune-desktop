@@ -8,12 +8,14 @@ pub mod translate;
 use crate::backends::plan::PlanTracker;
 use crate::backends::process::{build_cli_command, kill_process_tree, strip_newline};
 use crate::backends::prompt::build_pi_extension_ui_payload;
-use crate::backends::{AgentKind, UnifiedEvent, UserPromptKind, UserPromptResponse};
+use crate::backends::{
+    AccessMode, AgentKind, SpawnOptions, UnifiedEvent, UserPromptKind, UserPromptResponse,
+};
+use crate::runtime::event_hub::EventSink;
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{oneshot, Mutex};
@@ -104,8 +106,10 @@ impl PiWarmPool {
 
 /// 一个 `pi --mode rpc` 子进程的封装
 pub struct PiBackend {
-    /// 事件流绑定的 sessionId: warm 复用时 rebind 到真实会话
-    session_id: Arc<Mutex<String>>,
+    /// 事件流统一发射句柄: warm 复用时原地 rebind 到真实会话
+    sink: EventSink,
+    /// 该 Pi 进程绑定的实例 Token（供 `PiWarmPool` 复用时原地更新策略）
+    instance_token: Option<String>,
     child: Child,
     stdin: ChildStdin,
     pending: PendingRequests,
@@ -115,20 +119,62 @@ pub struct PiBackend {
 }
 
 impl PiBackend {
-    /// 启动 pi sidecar: spawn `pi --mode rpc`, 后台读 stdout 分流 (response 走 pending, event 翻译后走 agent_event)
+    /// 启动 pi sidecar: spawn `pi --mode rpc`, 后台读 stdout 分流 (response 走 pending, event 翻译后经 EventSink 发射)
     pub async fn spawn(
-        app: AppHandle,
-        session_id: String,
+        sink: EventSink,
         cwd: String,
         provider: Option<String>,
         model: Option<String>,
         cli_override: Option<String>,
+        opts: SpawnOptions,
     ) -> Result<Self, String> {
         let program = cli_override
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("pi");
         let mut cmd = build_cli_command(program, &["--mode", "rpc"]);
+        if opts.ephemeral && opts.access_mode == AccessMode::ReadOnly {
+            // Layer A 硬隔离（Stage 1 实测通过）：不落盘、禁 MCP、禁第三方扩展、仅保留只读内置工具
+            cmd.args([
+                "--no-session",
+                "--no-mcp",
+                "--no-extensions",
+                "--tools",
+                "read,grep,find,ls",
+            ]);
+        } else if opts.ephemeral {
+            cmd.arg("--no-session");
+        }
+        // 所有受管 Pi 进程（含预热槽与只读 Worker）统一加载内置 kitsune-control-ext.mjs
+        if opts.bridge_url.is_some() || opts.access_mode == AccessMode::ReadOnly {
+            match crate::bridge::pi_ext::ensure_control_extension_file() {
+                Ok(ext_path) => {
+                    cmd.arg("-e").arg(ext_path);
+                }
+                Err(e) => {
+                    if opts.access_mode == AccessMode::ReadOnly {
+                        return Err(format!("释放 Pi 只读控制扩展失败: {e}"));
+                    }
+                    eprintln!("[pi_backend] 释放控制扩展失败（降级无扩展启动）: {e}");
+                }
+            }
+        }
+        if let Some(ref url) = opts.bridge_url {
+            cmd.env("KITSUNE_BRIDGE_URL", url);
+        }
+        if let Some(ref tok) = opts.instance_token {
+            cmd.env("KITSUNE_INSTANCE_TOKEN", tok);
+        }
+        cmd.env(
+            "KITSUNE_DEFAULT_ACCESS_MODE",
+            if opts.access_mode == AccessMode::ReadOnly {
+                "read_only"
+            } else {
+                "read_write"
+            },
+        );
+        cmd.env("KITSUNE_CONFINE_CWD", if opts.confine_to_cwd { "1" } else { "0" });
+
         if let Some(p) = provider.as_deref() {
             cmd.arg("--provider").arg(p);
         }
@@ -155,8 +201,7 @@ impl PiBackend {
         let prompt_kinds_for_reader = pending_prompt_kinds.clone();
 
         // 严格按 \n 切帧读 stdout, 分流 response 与事件流
-        let sid = Arc::new(Mutex::new(session_id));
-        let sid_for_reader = sid.clone();
+        let sink_for_reader = sink.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             let mut buf = Vec::with_capacity(8192);
@@ -165,18 +210,11 @@ impl PiBackend {
                 buf.clear();
                 match reader.read_until(b'\n', &mut buf).await {
                     Ok(0) => {
-                        let sid = sid_for_reader.lock().await;
                         let ev = UnifiedEvent::ProcessExit {
                             agent_kind: AgentKind::Pi,
                             message: "pi 进程已退出".into(),
                         };
-                        let _ = app.emit(
-                            "agent_event",
-                            serde_json::json!({
-                                "sessionId": sid.as_str(),
-                                "event": ev,
-                            }),
-                        );
+                        sink_for_reader.emit(ev);
                         break;
                     }
                     Ok(_) => {
@@ -203,7 +241,6 @@ impl PiBackend {
                                 }
                                 let events = translate::translate_pi_frame(&frame);
                                 if !events.is_empty() {
-                                    let sid_str = sid_for_reader.lock().await.clone();
                                     for ev in events {
                                         if let UnifiedEvent::UserPrompt { ref request } = ev {
                                             prompt_kinds_for_reader
@@ -228,21 +265,9 @@ impl PiBackend {
                                             } => plan_tracker.ingest_tool_end(tool_call_id, result),
                                             _ => None,
                                         };
-                                        let _ = app.emit(
-                                            "agent_event",
-                                            serde_json::json!({
-                                                "sessionId": sid_str.as_str(),
-                                                "event": ev,
-                                            }),
-                                        );
+                                        sink_for_reader.emit(ev);
                                         if let Some(plan) = extra_plan {
-                                            let _ = app.emit(
-                                                "agent_event",
-                                                serde_json::json!({
-                                                    "sessionId": sid_str.as_str(),
-                                                    "event": UnifiedEvent::PlanUpdate { plan },
-                                                }),
-                                            );
+                                            sink_for_reader.emit(UnifiedEvent::PlanUpdate { plan });
                                         }
                                     }
                                 }
@@ -279,7 +304,8 @@ impl PiBackend {
         }
 
         Ok(PiBackend {
-            session_id: sid,
+            sink,
+            instance_token: opts.instance_token,
             child,
             stdin,
             pending,
@@ -288,9 +314,13 @@ impl PiBackend {
         })
     }
 
+    pub fn instance_token(&self) -> Option<&str> {
+        self.instance_token.as_deref()
+    }
+
     /// warm runtime 被新会话复用时, 把事件流 sessionId 改绑到真实会话
     pub async fn rebind_session(&self, new_session_id: String) {
-        *self.session_id.lock().await = new_session_id;
+        self.sink.rebind_session(new_session_id);
     }
 
     async fn send_command(&mut self, command: serde_json::Value) -> Result<(), String> {

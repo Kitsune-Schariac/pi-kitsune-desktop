@@ -3,6 +3,7 @@ import { Activity, Bot, FolderTree, GitBranch, X } from "lucide-react";
 import { useSessionStore } from "../../store/session";
 import { useGitStore } from "../../store/git";
 import { useFleetStore, parseSessionUuid } from "../../store/fleet";
+import { useBridgeStore } from "../../store/bridge";
 import { useFleetStreamEntries } from "../../hooks/useFleetStreamEntries";
 import { useUiStore, type InspectorTab } from "../../store/ui";
 import { useResizableWidth } from "../../hooks/useResizableWidth";
@@ -29,10 +30,11 @@ export function Inspector() {
     const id = s.activeSessionId;
     return id ? s.sessions[id]?.cwd : undefined;
   });
-  const fleetEnabled = useSessionStore((s) => {
-    const id = s.activeSessionId;
-    return id ? (s.sessions[id]?.capabilities.fleetView ?? true) : true;
-  });
+  const callsById = useBridgeStore((s) => s.callsById);
+  const bridgeActiveCount = useMemo(
+    () => Object.values(callsById).filter((c) => c.status === "running").length,
+    [callsById],
+  );
 
   // 概览页签的选中步骤: 选中 id 在当前会话 entries 里找不到 (切会话 / 历史刷新丢条目) 时回落概览遥测
   const selectedStepId = useUiStore((s) => s.selectedStepId);
@@ -62,16 +64,16 @@ export function Inspector() {
   const agentActiveCount = useMemo(() => {
     const streamRunning = streamEntries.filter((e) => e.state === "running").length;
     if (!activeSessionId) {
-      return runs.filter((r) => r.active).length;
+      return runs.filter((r) => r.active).length + bridgeActiveCount;
     }
     if (currentUuid === "") {
-      return streamRunning;
+      return streamRunning + bridgeActiveCount;
     }
     const localArtifactActive = runs.filter(
       (r) => r.active && r.session_id === currentUuid,
     ).length;
-    return streamRunning + localArtifactActive;
-  }, [activeSessionId, currentUuid, streamEntries, runs]);
+    return streamRunning + localArtifactActive + bridgeActiveCount;
+  }, [activeSessionId, currentUuid, streamEntries, runs, bridgeActiveCount]);
 
   const { width, dragging, onDragStart } = useResizableWidth({
     storageKey: "kitsune.rightPanelWidth",
@@ -98,17 +100,14 @@ export function Inspector() {
           </span>
         ) : null,
     },
-    ...(fleetEnabled
-      ? [{
-          key: "agents" as const,
-          label: "代理",
-          icon: <Bot className="h-[13px] w-[13px]" />,
-          badge: agentActiveCount > 0 ? <span className="live-dot" /> : null,
-        }]
-      : []),
+    {
+      key: "agents" as const,
+      label: "代理",
+      icon: <Bot className="h-[13px] w-[13px]" />,
+      badge: agentActiveCount > 0 ? <span className="live-dot" /> : null,
+    },
   ];
-  const effectiveTab: InspectorTab =
-    inspectorTab === "agents" && !fleetEnabled ? "overview" : inspectorTab;
+  const effectiveTab: InspectorTab = inspectorTab;
 
   return (
     <aside style={{ width }} className="inspector inspector-col">
