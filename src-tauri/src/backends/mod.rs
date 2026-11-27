@@ -253,6 +253,22 @@ pub struct PermissionOption {
     pub kind: String,
 }
 
+/// 委派审批/提问的来源追踪元数据（仅由桥接可写委派或群聊单点可写填充，主会话单聊为 `None`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedOrigin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_session_id: Option<String>,
+    pub target_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_id: Option<String>,
+    pub route_label: String,
+}
+
 /// 统一工具权限审批请求 (Claude `can_use_tool` / ACP `session/request_permission` 共用)。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -263,6 +279,8 @@ pub struct PermissionRequestPayload {
     pub description: Option<String>,
     pub input: Value,
     pub options: Vec<PermissionOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<DelegatedOrigin>,
 }
 
 /// Rust → 前端统一事件协议 (通过 `agent_event` 通道推送 `{ sessionId, event }`)。
@@ -597,6 +615,16 @@ impl AgentRuntime {
             Self::Claude(rt) => rt.stop().await,
             Self::Acp(rt) => rt.stop().await,
             Self::Codex(rt) => rt.stop().await,
+        }
+    }
+
+    /// 当前主会话是否处于只读/规划模式（用于判断是否需要获取工作区写租约）。
+    pub async fn is_read_only_mode(&self) -> bool {
+        match self {
+            Self::Pi(_) => false,
+            Self::Claude(rt) => rt.current_permission_mode().await == "plan",
+            Self::Acp(rt) => rt.current_permission_mode().await.as_deref() == Some("plan"),
+            Self::Codex(rt) => rt.current_permission_mode().await == "read-only",
         }
     }
 

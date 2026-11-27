@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
-import { Folder, MoreHorizontal, Network, PanelRight, X } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { Folder, Lock, MoreHorizontal, Network, PanelRight, X } from "lucide-react";
+import { normalizeCwdForCompare } from "../../lib/bridge";
 import { useSessionStore } from "../../store/session";
 import { useBridgeStore } from "../../store/bridge";
 import { useUiStore } from "../../store/ui";
@@ -25,10 +26,17 @@ export function StageHead() {
   const notify = useSessionStore((s) => s.notify);
   const sessionBridgeMap = useBridgeStore((s) => s.sessionBridgeEnabled);
   const bridgeConfig = useBridgeStore((s) => s.config);
+  const writeLeases = useBridgeStore((s) => s.writeLeases);
   const setSessionBridgeEnabled = useBridgeStore((s) => s.setSessionBridgeEnabled);
   const inspectorOpen = useUiStore((s) => s.inspectorOpen);
   const setInspectorOpen = useUiStore((s) => s.setInspectorOpen);
   const [menuOpen, setMenuOpen] = useState(false);
+
+  const activeWriteLease = useMemo(() => {
+    const key = normalizeCwdForCompare(active?.cwd);
+    if (!key) return null;
+    return writeLeases.find((l) => normalizeCwdForCompare(l.cwd) === key || l.normCwd === key) ?? null;
+  }, [active?.cwd, writeLeases]);
 
   const bridgeOn = activeSessionId
     ? sessionBridgeMap[activeSessionId] ?? bridgeConfig?.enabled ?? false
@@ -81,6 +89,16 @@ export function StageHead() {
         <Badge className="gap-2">
           <span className="live-dot" />
           运行中
+        </Badge>
+      )}
+      {activeWriteLease && (
+        <Badge
+          tone="warn"
+          className="gap-1"
+          title={`当前目录写租约持有人：${activeWriteLease.holder.label}（同一目录禁止并发写，不同 Git Worktree 可并行）`}
+        >
+          <Lock className="h-3 w-3" />
+          写租约: {activeWriteLease.holder.label}
         </Badge>
       )}
 

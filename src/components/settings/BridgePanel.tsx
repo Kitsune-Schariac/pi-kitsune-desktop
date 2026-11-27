@@ -1,6 +1,6 @@
 // 设置窗「跨 Agent 协作」子页: 桥接总开关、伙伴白名单/默认模型/用途描述、每轮次数与预算护栏。
 import { useEffect, useState } from "react";
-import { CheckCircle2, Lock, Network, RefreshCw, Save, Shield } from "lucide-react";
+import { CheckCircle2, Lock, Network, RefreshCw, Save, Shield, ShieldAlert } from "lucide-react";
 import { AGENT_KINDS, AGENT_META, type AgentKind } from "../../lib/agent";
 import type { BridgeConfig } from "../../lib/bridge";
 import { useAgentsStore } from "../../store/agents";
@@ -115,6 +115,30 @@ export function BridgePanel() {
                 />
                 <span className="text-label font-medium text-fg">
                   {cfg.enabled ? "已开启" : "已关闭"}
+                </span>
+              </div>
+            </div>
+
+            {/* Stage 5：显式 opt-in 可写委派开关（默认关闭） */}
+            <div className="flex items-start justify-between gap-4 border-t border-line pt-4">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2 text-lead font-semibold text-fg">
+                  <ShieldAlert className="h-4 w-4 text-warn" />
+                  <span>允许可写委派（mode = execute）</span>
+                  <Badge tone="warn">高权限 · 默认关闭</Badge>
+                </div>
+                <p className="text-label text-fg-3">
+                  开启后，主 Agent 可将单目标改码/命令任务委派给指定伙伴（禁止多目标并行写），并额外暴露异步任务等待/取消工具。所有写入严格受全局工作区写租约仲裁（同一目录互斥，独立 Git Worktree 可并行），危险审批将就地内嵌在调用卡片内，等待人工点击期间自动暂停超时计时。
+                </p>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <Switch
+                  checked={cfg.allowExecute}
+                  onChange={(checked) => setCfg({ ...cfg, allowExecute: checked })}
+                  ariaLabel="允许可写委派"
+                />
+                <span className="text-label font-medium text-fg">
+                  {cfg.allowExecute ? "已开启" : "已关闭"}
                 </span>
               </div>
             </div>

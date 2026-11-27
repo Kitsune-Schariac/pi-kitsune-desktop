@@ -67,6 +67,7 @@ async fn write_json_response(stream: &mut TcpStream, status: u16, body: &Value) 
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
         501 => "Not Implemented",
@@ -183,6 +184,7 @@ async fn handle_connection(
             AccessMode::ReadOnly => "read_only",
             AccessMode::ReadWrite => "read_write",
         };
+        let allow_execute = crate::bridge::config::load_bridge_config().allow_execute;
         write_json_response(
             &mut stream,
             200,
@@ -190,6 +192,7 @@ async fn handle_connection(
                 "accessMode": access_str,
                 "confineToCwd": binding.confine_to_cwd,
                 "bridgeEnabled": binding.bridge_enabled,
+                "allowExecute": allow_execute,
                 "readonlyAllowTools": ["read", "grep", "find", "ls"],
             }),
         )

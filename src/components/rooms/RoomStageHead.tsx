@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import {
   Coins,
   Folder,
+  Lock,
   MoreHorizontal,
   PanelRight,
   Plus,
@@ -14,12 +15,14 @@ import {
   VolumeX,
 } from "lucide-react";
 import { AGENT_META, type AgentKind } from "../../lib/agent";
+import { normalizeCwdForCompare } from "../../lib/bridge";
 import { computeRoomCostSummary, type RoomMember, type RoomMeta } from "../../lib/room";
 import { useAgentsStore } from "../../store/agents";
+import { useBridgeStore } from "../../store/bridge";
 import { useRoomsStore } from "../../store/rooms";
 import { useUiStore } from "../../store/ui";
 import { AgentBadge } from "../AgentBadge";
-import { Button, Input, Select } from "../ui";
+import { Badge, Button, Input, Select } from "../ui";
 
 function baseName(p: string): string {
   return p.split(/[\\/]/).filter(Boolean).pop() ?? p;
@@ -32,8 +35,15 @@ export function RoomStageHead({ meta }: { meta: RoomMeta }) {
   const deleteRoom = useRoomsStore((s) => s.deleteRoom);
   const stopAll = useRoomsStore((s) => s.stopAll);
   const agents = useAgentsStore((s) => s.agents);
+  const writeLeases = useBridgeStore((s) => s.writeLeases);
   const inspectorOpen = useUiStore((s) => s.inspectorOpen);
   const setInspectorOpen = useUiStore((s) => s.setInspectorOpen);
+
+  const activeWriteLease = useMemo(() => {
+    const key = normalizeCwdForCompare(meta.cwd);
+    if (!key) return null;
+    return writeLeases.find((l) => normalizeCwdForCompare(l.cwd) === key || l.normCwd === key) ?? null;
+  }, [meta.cwd, writeLeases]);
 
   const [editMemberId, setEditMemberId] = useState<string | null>(null);
   const [addingOpen, setAddingOpen] = useState(false);
@@ -111,6 +121,16 @@ export function RoomStageHead({ meta }: { meta: RoomMeta }) {
           <Folder className="h-[14px] w-[14px] shrink-0 text-fg-4" />
           <span className="truncate">{baseName(meta.cwd)}</span>
         </span>
+        {activeWriteLease && (
+          <Badge
+            tone="warn"
+            className="shrink-0 gap-1"
+            title={`当前工作区写租约持有人：${activeWriteLease.holder.label}`}
+          >
+            <Lock className="h-3 w-3" />
+            写租约: {activeWriteLease.holder.label}
+          </Badge>
+        )}
 
         <div className="ml-auto flex shrink-0 items-center gap-2">
           {/* 路由模式快速切换 */}

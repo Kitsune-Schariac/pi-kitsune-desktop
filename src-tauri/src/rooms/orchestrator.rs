@@ -10,7 +10,8 @@ use crate::backends::claude::ClaudeBackend;
 use crate::backends::codex::CodexBackend;
 use crate::backends::pi::PiBackend;
 use crate::backends::{
-    AccessMode, AgentKind, AgentRuntime, MessageUsage, SpawnOptions, UnifiedEvent,
+    AccessMode, AgentKind, AgentRuntime, DelegatedOrigin, MessageUsage, SpawnOptions,
+    UnifiedEvent, UserPromptResponse,
 };
 use crate::rooms::delta::{build_delta_prompt, parse_mentions};
 use crate::rooms::store;
@@ -18,12 +19,18 @@ use crate::rooms::types::{
     CreateRoomMemberInput, RoomMember, RoomMeta, RoomRoutingConfig, RoomRoutingMode, RoomSummary,
     TranscriptRecord,
 };
-use crate::runtime::invoker::{truncate_reply, ToolCountSummary, DEFAULT_REPLY_CHAR_LIMIT};
+use crate::runtime::invoker::{
+    auto_deny_pending_delegated, clear_pending_delegated_ui, truncate_reply, PausableClock,
+    ToolCountSummary, DEFAULT_REPLY_CHAR_LIMIT,
+};
 use crate::runtime::pool::{
     generate_instance_token, stop_evicted_slots, RuntimePool, SessionRole, SessionSlot,
     TokenBinding,
 };
 use crate::runtime::registry::{global_registry, OrchestratedKind};
+use crate::runtime::write_lease::{
+    global_delegated_hub, global_write_leases, DelegatedKind, LeaseHolder,
+};
 use futures_util::future::join_all;
 use serde_json::json;
 use std::collections::HashMap;
@@ -40,8 +47,6 @@ const ABORT_SETTLE_GRACE: Duration = Duration::from_secs(2);
 struct RoomRuntimeState {
     turn_generation: AtomicU64,
     active_cancels: std::sync::Mutex<Vec<CancellationToken>>,
-    /// 单成员轮次房间内写互斥锁（Stage 5 升级替换为跨入口全局 WorkspaceWriteLease）
-    write_lock: Mutex<()>,
 }
 
 impl RoomRuntimeState {
@@ -49,7 +54,6 @@ impl RoomRuntimeState {
         Self {
             turn_generation: AtomicU64::new(0),
             active_cancels: std::sync::Mutex::new(Vec::new()),
-            write_lock: Mutex::new(()),
         }
     }
 
@@ -385,7 +389,6 @@ async fn run_single_member_turn(
     hop: u8,
     read_only: bool,
     cancel: CancellationToken,
-    room_state: Arc<RoomRuntimeState>,
 ) -> Option<(u64 /* agent_msg_seq */, String /* reply_text */)> {
     let started = Instant::now();
     let room_id = meta.room_id.clone();
@@ -406,9 +409,64 @@ async fn run_single_member_turn(
         }),
     );
 
-    // 非并行单点写轮次获取房间内写互斥锁（Stage 5 升级为全局 WorkspaceWriteLease）
+    // Stage 5：非并行单点可写轮次通过全局 WorkspaceWriteLease 仲裁，跨单聊/桥接/群聊强互斥
     let _write_guard = if !read_only {
-        Some(room_state.write_lock.lock().await)
+        match global_write_leases().try_acquire(
+            &meta.cwd,
+            LeaseHolder::RoomSingleWrite {
+                room_id: room_id.clone(),
+                member_id: member.member_id.clone(),
+                worker_session_id: member.worker_session_id.clone(),
+                label: format!("群聊 · {}", member.alias),
+            },
+        ) {
+            Ok(g) => Some(g),
+            Err(conflict) => {
+                let err_rec = TranscriptRecord::AgentMessage {
+                    seq: 0,
+                    ts: now_ms(),
+                    member_id: member.member_id.clone(),
+                    alias: member.alias.clone(),
+                    agent_kind: member.agent_kind,
+                    worker_session_id: member.worker_session_id.clone(),
+                    reply_to_seq: trigger_seq,
+                    hop,
+                    read_only,
+                    text: String::new(),
+                    tool_summary: Vec::new(),
+                    usage: None,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    status: "error".into(),
+                    error: Some(conflict),
+                };
+                if let Ok(written) =
+                    store::append_records_locked(&room_id, vec![err_rec], Some(now_ms())).await
+                {
+                    for r in written {
+                        emit_room_event(
+                            &app,
+                            json!({ "type": "room_record_appended", "roomId": room_id, "record": r }),
+                        );
+                    }
+                }
+                emit_room_event(
+                    &app,
+                    json!({
+                        "type": "member_turn_state",
+                        "roomId": room_id,
+                        "memberId": member.member_id,
+                        "alias": member.alias,
+                        "agentKind": member.agent_kind,
+                        "workerSessionId": member.worker_session_id,
+                        "state": "error",
+                        "readOnly": read_only,
+                        "replyToSeq": trigger_seq,
+                        "hop": hop,
+                    }),
+                );
+                return None;
+            }
+        }
     } else {
         None
     };
@@ -609,23 +667,66 @@ async fn run_single_member_turn(
     let mut status = "ok".to_string();
     let mut needs_destroy = false;
 
-    let deadline = tokio::time::sleep(Duration::from_secs(ROOM_MEMBER_TIMEOUT_SECS));
-    tokio::pin!(deadline);
+    let mut pending_rx = global_delegated_hub().subscribe_pending_count(&member.worker_session_id);
+    let mut clock = PausableClock::new(Duration::from_secs(ROOM_MEMBER_TIMEOUT_SECS));
 
     loop {
+        let paused = *pending_rx.borrow_and_update() > 0;
+        clock.set_paused(paused);
+        let sleep_left = clock.time_left();
+        if let Some(left) = sleep_left {
+            if left.is_zero() {
+                status = "timeout".into();
+                last_error = Some("成员响应超时".into());
+                auto_deny_pending_delegated(
+                    &app,
+                    &slot,
+                    &member.worker_session_id,
+                    "群聊轮次超时自动取消",
+                )
+                .await;
+                needs_destroy = abort_and_wait_settle(&slot, &mut sub).await;
+                break;
+            }
+        }
+
+        let timeout_fut = async move {
+            match sleep_left {
+                Some(d) => tokio::time::sleep(d).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 status = "cancelled".into();
                 last_error = Some("已停止".into());
+                auto_deny_pending_delegated(
+                    &app,
+                    &slot,
+                    &member.worker_session_id,
+                    "群聊已停止",
+                )
+                .await;
                 needs_destroy = abort_and_wait_settle(&slot, &mut sub).await;
                 break;
             }
-            _ = &mut deadline => {
+            _ = timeout_fut => {
                 status = "timeout".into();
                 last_error = Some("成员响应超时".into());
+                auto_deny_pending_delegated(
+                    &app,
+                    &slot,
+                    &member.worker_session_id,
+                    "群聊轮次超时自动取消",
+                )
+                .await;
                 needs_destroy = abort_and_wait_settle(&slot, &mut sub).await;
                 break;
+            }
+            _ = pending_rx.changed(), if paused => {
+                // 用户响应群聊内嵌审批后，下一轮循环恢复净超时计时
             }
             ev_opt = sub.critical_rx.recv() => {
                 let Some(ev) = ev_opt else {
@@ -648,7 +749,7 @@ async fn run_single_member_turn(
                             }
                         }
                     }
-                    UnifiedEvent::PermissionRequest { request } => {
+                    UnifiedEvent::PermissionRequest { mut request } => {
                         if read_only {
                             // 并行只读第二道防线：宿主自动拒批任何写/命令审批
                             let mut rt = slot.runtime.lock().await;
@@ -660,6 +761,62 @@ async fn run_single_member_turn(
                                     None,
                                 )
                                 .await;
+                        } else {
+                            // 单点可写轮次：就地内嵌在对应成员气泡中等待人工审批，同时暂停超时计时
+                            request.origin = Some(DelegatedOrigin {
+                                owner_session_id: None,
+                                target_session_id: member.worker_session_id.clone(),
+                                call_id: None,
+                                room_id: Some(room_id.clone()),
+                                member_id: Some(member.member_id.clone()),
+                                route_label: format!("群聊 · {}", member.alias),
+                            });
+                            global_delegated_hub().register(
+                                &member.worker_session_id,
+                                request.id.clone(),
+                                DelegatedKind::Permission,
+                            );
+                            let _ = app.emit(
+                                "delegated_interaction",
+                                json!({
+                                    "type": "permission_request",
+                                    "request": request,
+                                }),
+                            );
+                        }
+                    }
+                    UnifiedEvent::UserPrompt { mut request } => {
+                        if read_only {
+                            let mut rt = slot.runtime.lock().await;
+                            let _ = rt
+                                .respond_user_prompt(
+                                    request.id,
+                                    UserPromptResponse::Cancel {
+                                        reason: Some("群聊并行只读轮次自动跳过交互提问".into()),
+                                    },
+                                )
+                                .await;
+                        } else {
+                            request.origin = Some(DelegatedOrigin {
+                                owner_session_id: None,
+                                target_session_id: member.worker_session_id.clone(),
+                                call_id: None,
+                                room_id: Some(room_id.clone()),
+                                member_id: Some(member.member_id.clone()),
+                                route_label: format!("群聊 · {}", member.alias),
+                            });
+                            global_delegated_hub().register(
+                                &member.worker_session_id,
+                                request.id.clone(),
+                                DelegatedKind::UserPrompt,
+                            );
+                            let _ = app.emit(
+                                "delegated_interaction",
+                                json!({
+                                    "type": "user_prompt",
+                                    "request": request,
+                                }),
+                            );
                         }
                     }
                     UnifiedEvent::TurnSettled => {
@@ -679,6 +836,9 @@ async fn run_single_member_turn(
             }
         }
     }
+
+    clear_pending_delegated_ui(&app, &member.worker_session_id);
+    global_delegated_hub().cleanup_session(&member.worker_session_id);
 
     let (raw_text, _) = sub.snapshot_text();
     drop(sub);
@@ -847,7 +1007,6 @@ fn spawn_round(
                     cur_hop,
                     is_parallel,
                     tok,
-                    Arc::clone(&state),
                 ));
             }
 

@@ -54,6 +54,15 @@ export interface PermissionOption {
   kind: string;
 }
 
+export interface DelegatedOrigin {
+  ownerSessionId?: string | null;
+  targetSessionId: string;
+  callId?: string | null;
+  roomId?: string | null;
+  memberId?: string | null;
+  routeLabel: string;
+}
+
 export interface PermissionRequest {
   id: string;
   toolName: string;
@@ -61,6 +70,7 @@ export interface PermissionRequest {
   description: string | null;
   input: unknown;
   options: PermissionOption[];
+  origin?: DelegatedOrigin | null;
 }
 
 export type PlanItemStatus = "pending" | "in_progress" | "completed" | "cancelled";
@@ -110,6 +120,7 @@ export interface UserPromptRequest {
   prefill?: string | null;
   allowCancel: boolean;
   sourceTool?: string | null;
+  origin?: DelegatedOrigin | null;
 }
 
 export type UserPromptResponse =

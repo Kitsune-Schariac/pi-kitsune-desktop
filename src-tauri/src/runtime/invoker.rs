@@ -10,13 +10,15 @@ use crate::backends::claude::ClaudeBackend;
 use crate::backends::codex::CodexBackend;
 use crate::backends::pi::PiBackend;
 use crate::backends::{
-    AccessMode, AgentKind, AgentRuntime, MessageUsage, SpawnOptions, UnifiedEvent,
+    AccessMode, AgentKind, AgentRuntime, DelegatedOrigin, MessageUsage, SpawnOptions,
+    UnifiedEvent, UserPromptResponse,
 };
 use crate::runtime::pool::{
     generate_instance_token, stop_evicted_slots, RuntimePool, SessionRole, SessionSlot,
     TokenBinding,
 };
 use crate::runtime::registry::{global_registry, OrchestratedKind};
+use crate::runtime::write_lease::{global_delegated_hub, DelegatedKind};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
@@ -416,30 +418,55 @@ pub async fn invoke_agent(
         return Ok(out);
     }
 
-    // 3. 事件主循环：接收关键事件、自动拒批只读审批、监听取消与硬超时
+    // 3. 事件主循环：接收关键事件、只读自动拒批 / 可写就地透传审批、暂停净超时与取消级联拒批
     let mut tool_counts: HashMap<String, u32> = HashMap::new();
     let mut usage: Option<MessageUsage> = None;
     let mut last_error: Option<String> = None;
     let mut status = "ok".to_string();
     let mut needs_destroy = false;
 
-    let deadline = tokio::time::sleep(Duration::from_secs(req.timeout_sec.clamp(10, 600)));
-    tokio::pin!(deadline);
+    let mut pending_rx = global_delegated_hub().subscribe_pending_count(&worker_sid);
+    let mut clock = PausableClock::new(Duration::from_secs(req.timeout_sec.clamp(10, 600)));
 
     loop {
+        let paused = *pending_rx.borrow_and_update() > 0;
+        clock.set_paused(paused);
+        let sleep_left = clock.time_left();
+        if let Some(left) = sleep_left {
+            if left.is_zero() {
+                status = "timeout".into();
+                last_error = Some(format!("调用超时 ({}s)", req.timeout_sec));
+                auto_deny_pending_delegated(app, &slot, &worker_sid, "调用超时自动取消").await;
+                needs_destroy = abort_and_wait_settle(&slot, &mut sub).await;
+                break;
+            }
+        }
+
+        let timeout_fut = async move {
+            match sleep_left {
+                Some(d) => tokio::time::sleep(d).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+
         tokio::select! {
             biased;
             _ = req.cancel_token.cancelled() => {
                 status = "cancelled".into();
                 last_error = Some("已取消调用".into());
+                auto_deny_pending_delegated(app, &slot, &worker_sid, "父任务已取消").await;
                 needs_destroy = abort_and_wait_settle(&slot, &mut sub).await;
                 break;
             }
-            _ = &mut deadline => {
+            _ = timeout_fut => {
                 status = "timeout".into();
                 last_error = Some(format!("调用超时 ({}s)", req.timeout_sec));
+                auto_deny_pending_delegated(app, &slot, &worker_sid, "调用超时自动取消").await;
                 needs_destroy = abort_and_wait_settle(&slot, &mut sub).await;
                 break;
+            }
+            _ = pending_rx.changed(), if paused => {
+                // 待审批数量变化（用户已响应），下一轮循环立即恢复净超时计时
             }
             ev_opt = sub.critical_rx.recv() => {
                 let Some(ev) = ev_opt else {
@@ -462,9 +489,9 @@ pub async fn invoke_agent(
                             }
                         }
                     }
-                    UnifiedEvent::PermissionRequest { request } => {
-                        // Stage 2/3 只读模式第二道防线：宿主侧一律拒绝审批请求
+                    UnifiedEvent::PermissionRequest { mut request } => {
                         if req.access_mode == AccessMode::ReadOnly {
+                            // 只读模式第二道防线：宿主侧一律拒绝审批请求
                             let mut rt = slot.runtime.lock().await;
                             let _ = rt
                                 .respond_permission(
@@ -474,6 +501,70 @@ pub async fn invoke_agent(
                                     None,
                                 )
                                 .await;
+                        } else {
+                            // Stage 5 可写委派：附带来源路由元数据并推送卡片内嵌审批，自动暂停净超时
+                            request.origin = Some(DelegatedOrigin {
+                                owner_session_id: Some(req.owner_session_id.clone()),
+                                target_session_id: worker_sid.clone(),
+                                call_id: Some(req.call_id.clone()),
+                                room_id: None,
+                                member_id: None,
+                                route_label: format!(
+                                    "{} → {}",
+                                    req.caller_kind.badge(),
+                                    req.target_kind.badge()
+                                ),
+                            });
+                            global_delegated_hub().register(
+                                &worker_sid,
+                                request.id.clone(),
+                                DelegatedKind::Permission,
+                            );
+                            let _ = app.emit(
+                                "delegated_interaction",
+                                json!({
+                                    "type": "permission_request",
+                                    "request": request,
+                                }),
+                            );
+                        }
+                    }
+                    UnifiedEvent::UserPrompt { mut request } => {
+                        if req.access_mode == AccessMode::ReadOnly {
+                            let mut rt = slot.runtime.lock().await;
+                            let _ = rt
+                                .respond_user_prompt(
+                                    request.id,
+                                    UserPromptResponse::Cancel {
+                                        reason: Some("Kitsune 只读咨询模式自动跳过交互提问".into()),
+                                    },
+                                )
+                                .await;
+                        } else {
+                            request.origin = Some(DelegatedOrigin {
+                                owner_session_id: Some(req.owner_session_id.clone()),
+                                target_session_id: worker_sid.clone(),
+                                call_id: Some(req.call_id.clone()),
+                                room_id: None,
+                                member_id: None,
+                                route_label: format!(
+                                    "{} → {}",
+                                    req.caller_kind.badge(),
+                                    req.target_kind.badge()
+                                ),
+                            });
+                            global_delegated_hub().register(
+                                &worker_sid,
+                                request.id.clone(),
+                                DelegatedKind::UserPrompt,
+                            );
+                            let _ = app.emit(
+                                "delegated_interaction",
+                                json!({
+                                    "type": "user_prompt",
+                                    "request": request,
+                                }),
+                            );
                         }
                     }
                     UnifiedEvent::TurnSettled => {
@@ -493,6 +584,9 @@ pub async fn invoke_agent(
             }
         }
     }
+
+    clear_pending_delegated_ui(app, &worker_sid);
+    global_delegated_hub().cleanup_session(&worker_sid);
 
     let (raw_text, acc_truncated_bytes) = sub.snapshot_text();
     drop(sub);
@@ -526,6 +620,92 @@ pub async fn invoke_agent(
     };
     emit_finished(app, &req, &out);
     Ok(out)
+}
+
+/// 可暂停净执行时钟：人工审批/提问期间冻结剩余预算，用户响应后从断点继续计时。
+pub(crate) struct PausableClock {
+    remaining: Duration,
+    active_since: Option<Instant>,
+}
+
+impl PausableClock {
+    pub(crate) fn new(total: Duration) -> Self {
+        Self {
+            remaining: total,
+            active_since: Some(Instant::now()),
+        }
+    }
+
+    pub(crate) fn set_paused(&mut self, paused: bool) {
+        if paused {
+            if let Some(since) = self.active_since.take() {
+                self.remaining = self.remaining.saturating_sub(since.elapsed());
+            }
+        } else if self.active_since.is_none() {
+            self.active_since = Some(Instant::now());
+        }
+    }
+
+    pub(crate) fn time_left(&self) -> Option<Duration> {
+        self.active_since
+            .map(|since| self.remaining.saturating_sub(since.elapsed()))
+    }
+}
+
+/// 父任务取消或超时时，在 `abort` 前先把所有挂起中的委派审批/提问自动拒批并通知前端清理卡片。
+pub(crate) async fn auto_deny_pending_delegated(
+    app: &AppHandle,
+    slot: &Arc<SessionSlot>,
+    worker_sid: &str,
+    reason: &str,
+) {
+    let pending = global_delegated_hub().take_all_for_session(worker_sid);
+    if pending.is_empty() {
+        return;
+    }
+    let mut rt = slot.runtime.lock().await;
+    for (req_id, kind) in pending {
+        match kind {
+            DelegatedKind::Permission => {
+                let _ = rt
+                    .respond_permission(req_id.clone(), false, Some(reason.to_string()), None)
+                    .await;
+            }
+            DelegatedKind::UserPrompt => {
+                let _ = rt
+                    .respond_user_prompt(
+                        req_id.clone(),
+                        UserPromptResponse::Cancel {
+                            reason: Some(reason.to_string()),
+                        },
+                    )
+                    .await;
+            }
+        }
+        let _ = app.emit(
+            "delegated_interaction",
+            json!({
+                "type": "resolved",
+                "targetSessionId": worker_sid,
+                "requestId": req_id,
+            }),
+        );
+    }
+}
+
+/// 终态/异常退出时清理前端可能残余的未决委派交互卡片。
+pub(crate) fn clear_pending_delegated_ui(app: &AppHandle, worker_sid: &str) {
+    let pending = global_delegated_hub().take_all_for_session(worker_sid);
+    for (req_id, _) in pending {
+        let _ = app.emit(
+            "delegated_interaction",
+            json!({
+                "type": "resolved",
+                "targetSessionId": worker_sid,
+                "requestId": req_id,
+            }),
+        );
+    }
 }
 
 /// 发送 `abort` 后限时等待 2s 终态；返回 `true` 表示未在限时内归位、必须销毁重建该 Worker。
@@ -601,5 +781,22 @@ mod tests {
         assert!(trunc2);
         assert!(s2.contains("原始长度 500 字符"));
         assert!(s2.contains("bc_2"));
+    }
+
+    #[tokio::test]
+    async fn pausable_clock_freezes_budget_while_waiting_for_approval() {
+        let mut clock = PausableClock::new(Duration::from_millis(120));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        clock.set_paused(true);
+        assert!(clock.time_left().is_none());
+        // 暂停时长远超原始总预算，不应触发超时
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert!(clock.time_left().is_none());
+        clock.set_paused(false);
+        let left = clock.time_left().expect("resumed clock should report time left");
+        assert!(
+            left > Duration::from_millis(30),
+            "expected preserved remaining budget, got {left:?}"
+        );
     }
 }

@@ -570,6 +570,7 @@ impl ClaudeStreamTranslator {
                 description,
                 input,
                 options,
+                origin: None,
             },
         }]
     }

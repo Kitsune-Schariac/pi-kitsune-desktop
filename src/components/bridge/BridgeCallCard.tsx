@@ -13,7 +13,9 @@ import {
   Eye,
   Lock,
   MessageSquarePlus,
+  Pencil,
   Send,
+  ShieldAlert,
   Square,
   Wrench,
   X,
@@ -30,6 +32,7 @@ import { useBridgeStore } from "../../store/bridge";
 import { useSessionStore } from "../../store/session";
 import { AgentBadge } from "../AgentBadge";
 import { Markdown } from "../Markdown";
+import { DelegatedInteractionInline } from "./DelegatedInteractionInline";
 
 export const BridgeCallCard = memo(function BridgeCallCard({
   call,
@@ -74,6 +77,25 @@ export const BridgeCallCard = memo(function BridgeCallCard({
   const markAdopted = useBridgeStore((s) => s.markAdopted);
   const dismissCall = useBridgeStore((s) => s.dismissCall);
   const openWorkerInspector = useBridgeStore((s) => s.openWorkerInspector);
+  const allDelegatedPerms = useBridgeStore((s) => s.delegatedPermissions);
+  const allDelegatedPrompts = useBridgeStore((s) => s.delegatedPrompts);
+
+  const pendingPerms = useMemo(
+    () => allDelegatedPerms.filter((r) => r.origin?.callId === call.callId),
+    [allDelegatedPerms, call.callId],
+  );
+  const pendingPrompts = useMemo(
+    () => allDelegatedPrompts.filter((r) => r.origin?.callId === call.callId),
+    [allDelegatedPrompts, call.callId],
+  );
+  const pendingInteractionCount = pendingPerms.length + pendingPrompts.length;
+
+  // 若后台可写委派发来审批或提问而卡片当前折叠，自动展开避免漏批
+  useEffect(() => {
+    if (pendingInteractionCount > 0) {
+      setExpanded(true);
+    }
+  }, [pendingInteractionCount]);
 
   const elapsedMs = isRunning ? Math.max(0, Date.now() - call.startedAt) : call.durationMs;
   const tokenText = useMemo(() => formatBridgeTokens(call.usage), [call.usage]);
@@ -138,16 +160,35 @@ export const BridgeCallCard = memo(function BridgeCallCard({
           </span>
 
           <span className="truncate text-label font-medium text-fg">
-            {call.kind === "summon" ? `召唤 ${targetLabel}` : `咨询 ${targetLabel}`}
+            {call.kind === "summon"
+              ? `召唤 ${targetLabel}`
+              : call.mode === "read_write"
+                ? `委派 ${targetLabel}`
+                : `咨询 ${targetLabel}`}
           </span>
 
-          {call.mode === "read_only" && (
+          {call.mode === "read_only" ? (
             <span
               className="inline-flex shrink-0 items-center gap-1 rounded bg-fg/[0.05] px-2 py-1 text-meta text-fg-3"
               title="只读安全边界：禁止改文件与执行写命令"
             >
               <Lock className="h-3 w-3" />
               只读
+            </span>
+          ) : (
+            <span
+              className="inline-flex shrink-0 items-center gap-1 rounded bg-[color-mix(in_srgb,var(--warn)_14%,transparent)] px-2 py-1 text-meta font-medium text-warn"
+              title="可写委派 (execute)：持有当前目录工作区写租约"
+            >
+              <Pencil className="h-3 w-3" />
+              可写
+            </span>
+          )}
+
+          {pendingInteractionCount > 0 && (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[color-mix(in_srgb,var(--warn)_18%,transparent)] px-2 py-1 text-meta font-semibold text-warn">
+              <ShieldAlert className="h-3 w-3" />
+              待审批 ({pendingInteractionCount})
             </span>
           )}
         </button>
@@ -194,6 +235,9 @@ export const BridgeCallCard = memo(function BridgeCallCard({
             </div>
           )}
 
+          {/* Stage 5：就地内嵌委派审批与提问区（不弹全局模态框抢焦点） */}
+          <DelegatedInteractionInline permissions={pendingPerms} prompts={pendingPrompts} />
+
           {/* 运行中流式预览或最终 Markdown 回复 */}
           {isRunning ? (
             <div className="text-body text-fg-2">
@@ -203,9 +247,15 @@ export const BridgeCallCard = memo(function BridgeCallCard({
                 </div>
               ) : (
                 <div className="flex items-center gap-2 py-1 text-label text-fg-3">
-                  <span>{targetLabel} 正在只读分析中</span>
+                  <span>
+                    {call.mode === "read_write"
+                      ? `${targetLabel} 正在执行可写委派`
+                      : `${targetLabel} 正在只读分析中`}
+                  </span>
                   {liveToolCount > 0 && (
-                    <span className="font-mono text-meta text-fg-4">· 已调用 {liveToolCount} 次只读工具</span>
+                    <span className="font-mono text-meta text-fg-4">
+                      · 已调用 {liveToolCount} 次{call.mode === "read_write" ? "工具" : "只读工具"}
+                    </span>
                   )}
                 </div>
               )}

@@ -1,5 +1,11 @@
 // 跨 Agent 召唤 / 桥接与进程预算统一前端契约（对应 Rust `runtime/invoker.rs`、`runtime/pool.rs`、`lib.rs`）
-import { AGENT_META, type AgentKind, type MessageUsage } from "./agent";
+import {
+  AGENT_META,
+  type AgentKind,
+  type MessageUsage,
+  type PermissionRequest,
+  type UserPromptRequest,
+} from "./agent";
 
 export type BridgeAccessMode = "read_only" | "read_write";
 export type BridgeCallKind = "summon" | "bridge";
@@ -14,6 +20,46 @@ export interface RuntimeBudget {
   activeCount: number;
   maxCount: number;
   idleWorkerCount: number;
+}
+
+export type WriteLeaseHolder =
+  | { kind: "user_primary"; sessionId: string; label: string }
+  | {
+      kind: "bridge_execute";
+      ownerSessionId: string;
+      callId: string;
+      targetSessionId: string;
+      label: string;
+    }
+  | {
+      kind: "room_single_write";
+      roomId: string;
+      memberId: string;
+      workerSessionId: string;
+      label: string;
+    };
+
+export interface WriteLeaseSnapshot {
+  normCwd: string;
+  cwd: string;
+  holder: WriteLeaseHolder;
+  acquiredAt: number;
+}
+
+export type DelegatedInteractionEvent =
+  | { type: "permission_request"; request: PermissionRequest }
+  | { type: "user_prompt"; request: UserPromptRequest }
+  | { type: "resolved"; targetSessionId: string; requestId: string };
+
+/** 轻量规范化路径供前端与 Rust `LeaseSnapshot.normCwd` 对比（兼容 Windows 大小写与斜杠） */
+export function normalizeCwdForCompare(cwd?: string | null): string {
+  if (!cwd) return "";
+  let s = cwd.trim().replace(/\\/g, "/");
+  while (s.length > 1 && s.endsWith("/")) {
+    if (s.length === 3 && s[1] === ":") break;
+    s = s.slice(0, -1);
+  }
+  return /^[a-zA-Z]:/.test(s) ? s.toLowerCase() : s;
 }
 
 export interface BridgePartnerConfig {

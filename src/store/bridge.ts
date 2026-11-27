@@ -1,13 +1,20 @@
 // 跨 Agent 召唤 / 桥接调用、配置与进程预算 store
 import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
-import type { AgentKind } from "../lib/agent";
+import type {
+  AgentKind,
+  PermissionRequest,
+  UserPromptRequest,
+  UserPromptResponse,
+} from "../lib/agent";
 import type {
   BridgeCallRecord,
   BridgeConfig,
   BridgeEvent,
   BridgeHistoryRecord,
+  DelegatedInteractionEvent,
   RuntimeBudget,
+  WriteLeaseSnapshot,
 } from "../lib/bridge";
 import { useSessionStore } from "./session";
 import { useUiStore } from "./ui";
@@ -28,8 +35,26 @@ interface BridgeStore {
   /** 全局运行中进程预算 */
   budget: RuntimeBudget | null;
   reclaiming: boolean;
+  /** 卡片/气泡就地内嵌展示的待决委派权限审批 */
+  delegatedPermissions: PermissionRequest[];
+  /** 卡片/气泡就地内嵌展示的待决委派引导提问 */
+  delegatedPrompts: UserPromptRequest[];
+  /** 全局工作区写租约实时快照（跨单聊 / 桥接可写 / 群聊单点可写） */
+  writeLeases: WriteLeaseSnapshot[];
 
   handleEvent: (ev: BridgeEvent) => void;
+  handleDelegatedInteraction: (ev: DelegatedInteractionEvent) => void;
+  handleWriteLeasesChanged: (leases: WriteLeaseSnapshot[]) => void;
+  refreshWriteLeases: () => Promise<void>;
+  respondDelegatedPermission: (
+    req: PermissionRequest,
+    allow: boolean,
+    opts?: { reason?: string; optionId?: string },
+  ) => Promise<void>;
+  respondDelegatedPrompt: (
+    req: UserPromptRequest,
+    response: UserPromptResponse,
+  ) => Promise<void>;
   summonAgent: (
     ownerSessionId: string,
     targetKind: AgentKind,
@@ -63,6 +88,81 @@ export const useBridgeStore = create<BridgeStore>((set, get) => ({
   selectedWorkerCallId: null,
   budget: null,
   reclaiming: false,
+  delegatedPermissions: [],
+  delegatedPrompts: [],
+  writeLeases: [],
+
+  handleDelegatedInteraction: (ev) => {
+    if (ev.type === "permission_request") {
+      set((state) => {
+        if (state.delegatedPermissions.some((r) => r.id === ev.request.id)) return state;
+        return { delegatedPermissions: [...state.delegatedPermissions, ev.request] };
+      });
+      return;
+    }
+    if (ev.type === "user_prompt") {
+      set((state) => {
+        if (state.delegatedPrompts.some((r) => r.id === ev.request.id)) return state;
+        return { delegatedPrompts: [...state.delegatedPrompts, ev.request] };
+      });
+      return;
+    }
+    if (ev.type === "resolved") {
+      set((state) => ({
+        delegatedPermissions: state.delegatedPermissions.filter((r) => r.id !== ev.requestId),
+        delegatedPrompts: state.delegatedPrompts.filter((r) => r.id !== ev.requestId),
+      }));
+    }
+  },
+
+  handleWriteLeasesChanged: (leases) => {
+    set({ writeLeases: Array.isArray(leases) ? leases : [] });
+  },
+
+  refreshWriteLeases: async () => {
+    try {
+      const leases = await invoke<WriteLeaseSnapshot[]>("list_write_leases");
+      set({ writeLeases: Array.isArray(leases) ? leases : [] });
+    } catch {
+      /* ignore */
+    }
+  },
+
+  respondDelegatedPermission: async (req, allow, opts) => {
+    const targetSessionId = req.origin?.targetSessionId;
+    if (!targetSessionId) return;
+    set((state) => ({
+      delegatedPermissions: state.delegatedPermissions.filter((r) => r.id !== req.id),
+    }));
+    try {
+      await invoke("respond_permission", {
+        sessionId: targetSessionId,
+        requestId: req.id,
+        allow,
+        reason: opts?.reason ?? null,
+        optionId: opts?.optionId ?? null,
+      });
+    } catch (e) {
+      useSessionStore.getState().notify(`提交委派审批失败: ${String(e)}`, "error");
+    }
+  },
+
+  respondDelegatedPrompt: async (req, response) => {
+    const targetSessionId = req.origin?.targetSessionId;
+    if (!targetSessionId) return;
+    set((state) => ({
+      delegatedPrompts: state.delegatedPrompts.filter((r) => r.id !== req.id),
+    }));
+    try {
+      await invoke("respond_user_prompt", {
+        sessionId: targetSessionId,
+        requestId: req.id,
+        response,
+      });
+    } catch (e) {
+      useSessionStore.getState().notify(`提交委派提问回复失败: ${String(e)}`, "error");
+    }
+  },
 
   handleEvent: (ev) => {
     if (ev.type === "call_started") {

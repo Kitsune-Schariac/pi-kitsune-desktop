@@ -773,13 +773,39 @@ async fn send_prompt(
 ) -> Result<serde_json::Value, String> {
     let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
     let mut rt = slot.runtime.lock().await;
-    rt.send_prompt(message, images).await
+    let acquired_lease = if matches!(slot.role, SessionRole::UserPrimary)
+        && !rt.is_read_only_mode().await
+    {
+        runtime::write_lease::global_write_leases().acquire_manual_for_primary(
+            &slot.cwd,
+            &session_id,
+            format!("单聊 · {}", slot.agent_kind.label()),
+        )?;
+        true
+    } else {
+        false
+    };
+    let res = rt.send_prompt(message, images).await;
+    if acquired_lease {
+        let handled_locally = res
+            .as_ref()
+            .ok()
+            .and_then(|v| v.get("disposition"))
+            .and_then(|v| v.as_str())
+            == Some("handled");
+        if res.is_err() || handled_locally {
+            runtime::write_lease::global_write_leases().release_for_session(&session_id);
+        }
+    }
+    res
 }
 
 #[tauri::command]
 async fn abort_session(state: State<'_, SharedRuntime>, session_id: String) -> Result<(), String> {
-    // 级联中止该主会话派生的全部在途召唤/桥接调用
+    // 级联中止该主会话派生的全部在途召唤/桥接调用与异步 execute 任务，并释放主会话写租约
     let _ = state.cancel_children_of(&session_id);
+    let _ = bridge::tools::global_task_manager().cancel_all_for_owner(&session_id);
+    runtime::write_lease::global_write_leases().release_for_session(&session_id);
     let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
     let mut rt = slot.runtime.lock().await;
     rt.abort().await
@@ -813,6 +839,8 @@ async fn send_follow_up(
 async fn stop_session(state: State<'_, SharedRuntime>, session_id: String) -> Result<(), String> {
     bridge::tools::global_turn_budget().remove_session(&session_id);
     let _ = state.cancel_children_of(&session_id);
+    let _ = bridge::tools::global_task_manager().cancel_all_for_owner(&session_id);
+    runtime::write_lease::global_write_leases().release_for_session(&session_id);
     let child_workers = state.take_workers_of_owner(&session_id);
     for w in child_workers {
         let mut rt = w.runtime.lock().await;
@@ -950,19 +978,35 @@ async fn send_extension_ui_response(
 /// 跨 Agent 统一提问引导回复响应 (Claude `AskUserQuestion` / Pi `extension_ui_request` / ACP & Codex 共用)
 #[tauri::command]
 async fn respond_user_prompt(
+    app: tauri::AppHandle,
     state: State<'_, SharedRuntime>,
     session_id: String,
     request_id: String,
     response: UserPromptResponse,
 ) -> Result<(), String> {
     let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
-    let mut rt = slot.runtime.lock().await;
-    rt.respond_user_prompt(request_id, response).await
+    let req_id_copy = request_id.clone();
+    let res = {
+        let mut rt = slot.runtime.lock().await;
+        rt.respond_user_prompt(request_id, response).await
+    };
+    if runtime::write_lease::global_delegated_hub().mark_resolved(&session_id, &req_id_copy) {
+        let _ = app.emit(
+            "delegated_interaction",
+            serde_json::json!({
+                "type": "resolved",
+                "targetSessionId": session_id,
+                "requestId": req_id_copy,
+            }),
+        );
+    }
+    res
 }
 
 /// 统一工具权限审批响应 (Claude Code `can_use_tool` / ACP `session/request_permission` / Codex 共用)
 #[tauri::command]
 async fn respond_permission(
+    app: tauri::AppHandle,
     state: State<'_, SharedRuntime>,
     session_id: String,
     request_id: String,
@@ -971,9 +1015,23 @@ async fn respond_permission(
     option_id: Option<String>,
 ) -> Result<(), String> {
     let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
-    let mut rt = slot.runtime.lock().await;
-    rt.respond_permission(request_id, allow, reason, option_id)
-        .await
+    let req_id_copy = request_id.clone();
+    let res = {
+        let mut rt = slot.runtime.lock().await;
+        rt.respond_permission(request_id, allow, reason, option_id)
+            .await
+    };
+    if runtime::write_lease::global_delegated_hub().mark_resolved(&session_id, &req_id_copy) {
+        let _ = app.emit(
+            "delegated_interaction",
+            serde_json::json!({
+                "type": "resolved",
+                "targetSessionId": session_id,
+                "requestId": req_id_copy,
+            }),
+        );
+    }
+    res
 }
 
 /// 运行中一键切换权限模式 (Claude / ACP / Codex)
@@ -1008,6 +1066,7 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            runtime::write_lease::global_write_leases().set_app_handle(app.handle().clone());
             let hub = Arc::new(AgentEventHub::new(app.handle().clone()));
             let pool: SharedRuntime = Arc::new(RuntimePool::new(hub));
             app.manage(Arc::clone(&pool));
@@ -1061,6 +1120,7 @@ pub fn run() {
             start_session, send_prompt, abort_session, stop_session,
             send_steer, send_follow_up,
             summon_agent, cancel_summon, list_runtime_budget, reclaim_idle_workers,
+            runtime::write_lease::list_write_leases,
             set_session_bridge_enabled,
             bridge::config::read_bridge_config, bridge::config::write_bridge_config,
             bridge::history::read_bridge_history,

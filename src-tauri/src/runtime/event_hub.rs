@@ -105,6 +105,12 @@ impl AgentEventHub {
         if matches!(event, UnifiedEvent::TurnStart) {
             crate::bridge::tools::global_turn_budget().on_turn_start(session_id);
         }
+        if matches!(
+            event,
+            UnifiedEvent::TurnSettled | UnifiedEvent::ProcessExit { .. }
+        ) {
+            crate::runtime::write_lease::global_write_leases().release_for_session(session_id);
+        }
         if let Some(ref app) = self.app {
             let _ = app.emit(
                 "agent_event",

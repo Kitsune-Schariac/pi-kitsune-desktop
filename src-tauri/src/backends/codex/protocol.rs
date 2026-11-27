@@ -653,6 +653,7 @@ pub fn translate_codex_approval_request(
                         kind: "reject_once".into(),
                     },
                 ],
+                origin: None,
             };
             Some((payload, CodexApprovalKind::CommandExecution))
         }
@@ -695,6 +696,7 @@ pub fn translate_codex_approval_request(
                         kind: "reject_once".into(),
                     },
                 ],
+                origin: None,
             };
             Some((payload, CodexApprovalKind::FileChange))
         }
@@ -737,6 +739,7 @@ pub fn translate_codex_approval_request(
                         kind: "reject_once".into(),
                     },
                 ],
+                origin: None,
             };
             Some((payload, CodexApprovalKind::Permissions { requested }))
         }
@@ -775,6 +778,7 @@ pub fn translate_codex_approval_request(
                         kind: "reject_once".into(),
                     },
                 ],
+                origin: None,
             };
             Some((payload, CodexApprovalKind::LegacyExecCommand))
         }
@@ -813,6 +817,7 @@ pub fn translate_codex_approval_request(
                         kind: "reject_once".into(),
                     },
                 ],
+                origin: None,
             };
             Some((payload, CodexApprovalKind::LegacyApplyPatch))
         }
@@ -952,6 +957,7 @@ pub fn translate_codex_user_input_request(
         prefill: None,
         allow_cancel: true,
         source_tool: Some("codex_request_user_input".to_string()),
+        origin: None,
     })
 }
 

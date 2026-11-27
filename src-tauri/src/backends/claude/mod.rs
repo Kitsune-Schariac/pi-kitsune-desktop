@@ -330,6 +330,10 @@ pub struct ClaudeBackend {
 }
 
 impl ClaudeBackend {
+    pub async fn current_permission_mode(&self) -> String {
+        self.permission_mode.lock().await.clone()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn(
         sink: EventSink,

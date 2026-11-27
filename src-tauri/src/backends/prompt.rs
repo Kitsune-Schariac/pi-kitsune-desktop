@@ -67,6 +67,8 @@ pub struct UserPromptRequest {
     pub allow_cancel: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<crate::backends::DelegatedOrigin>,
 }
 
 fn default_true() -> bool {
@@ -208,6 +210,7 @@ pub fn parse_claude_ask_user_question(
         prefill: None,
         allow_cancel: true,
         source_tool: Some("AskUserQuestion".to_string()),
+        origin: None,
     })
 }
 
@@ -282,6 +285,7 @@ pub fn parse_pi_extension_ui_request(frame: &Value) -> Option<UserPromptRequest>
             prefill: None,
             allow_cancel: true,
             source_tool: Some("pi_extension_ui".to_string()),
+            origin: None,
         }),
         "select" => {
             let options: Vec<PromptOption> = frame
@@ -325,6 +329,7 @@ pub fn parse_pi_extension_ui_request(frame: &Value) -> Option<UserPromptRequest>
                 prefill: None,
                 allow_cancel: true,
                 source_tool: Some("pi_extension_ui".to_string()),
+                origin: None,
             })
         }
         "input" | "editor" => {
@@ -357,6 +362,7 @@ pub fn parse_pi_extension_ui_request(frame: &Value) -> Option<UserPromptRequest>
                 prefill,
                 allow_cancel: true,
                 source_tool: Some("pi_extension_ui".to_string()),
+                origin: None,
             })
         }
         _ => None,

@@ -69,6 +69,7 @@ export default function App() {
     useThemeStore.getState().init();
     void useAgentsStore.getState().loadAgents();
     void useBridgeStore.getState().loadConfig();
+    void useBridgeStore.getState().refreshWriteLeases();
     void useRoomsStore.getState().loadRooms();
   }, [loadProjects]);
 

@@ -5,7 +5,9 @@
 import fs from "node:fs";
 import path from "node:path";
 
-const BRIDGE_TOOLS = new Set(["kitsune_list_agents", "kitsune_ask_agents"]);
+const BASE_BRIDGE_TOOLS = ["kitsune_list_agents", "kitsune_ask_agents"];
+const EXECUTE_BRIDGE_TOOLS = ["kitsune_wait_agent_tasks", "kitsune_cancel_agent_task"];
+const BRIDGE_TOOLS = new Set([...BASE_BRIDGE_TOOLS, ...EXECUTE_BRIDGE_TOOLS]);
 const DEFAULT_READONLY_TOOLS = ["read", "grep", "find", "ls"];
 
 function isPathInsideCwd(rawPath, cwd) {
@@ -64,14 +66,20 @@ export default function kitsuneControlExt(pi) {
     accessMode: envDefaultMode,
     confineToCwd: envConfineCwd,
     bridgeEnabled: false,
+    allowExecute: false,
     readonlyAllowTools: DEFAULT_READONLY_TOOLS,
   };
 
+  function activeBridgeToolsFor(policy) {
+    if (!policy.bridgeEnabled) return [];
+    return policy.allowExecute
+      ? [...BASE_BRIDGE_TOOLS, ...EXECUTE_BRIDGE_TOOLS]
+      : [...BASE_BRIDGE_TOOLS];
+  }
+
   function computeAllowedSet(policy) {
     const allow = new Set(policy.readonlyAllowTools || DEFAULT_READONLY_TOOLS);
-    if (policy.bridgeEnabled) {
-      for (const t of BRIDGE_TOOLS) allow.add(t);
-    }
+    for (const t of activeBridgeToolsFor(policy)) allow.add(t);
     return allow;
   }
 
@@ -86,8 +94,8 @@ export default function kitsuneControlExt(pi) {
         baselineTools.length > 0
           ? baselineTools
           : pi.getActiveTools().filter((n) => !BRIDGE_TOOLS.has(n));
-      desired = [...new Set([...base, ...(policy.bridgeEnabled ? [...BRIDGE_TOOLS] : [])])].filter(
-        (n) => allNames.has(n),
+      desired = [...new Set([...base, ...activeBridgeToolsFor(policy)])].filter((n) =>
+        allNames.has(n),
       );
     }
     const active = pi.getActiveTools();
@@ -227,6 +235,108 @@ export default function kitsuneControlExt(pi) {
     },
   });
 
+  // 仅当服务端显式开启 allowExecute 时激活以下两个异步 execute 任务工具（默认隐藏、零 Token 占用）
+  pi.registerTool({
+    name: "kitsune_wait_agent_tasks",
+    label: "Kitsune Wait Agent Tasks",
+    defaultActive: false,
+    description:
+      "Wait for one or more asynchronous Kitsune execute tasks (returned as pending taskIds by kitsune_ask_agents) to finish.",
+    promptSnippet: "Wait for pending Kitsune execute tasks",
+    parameters: {
+      type: "object",
+      properties: {
+        taskIds: {
+          type: "array",
+          items: { type: "string" },
+          description: "Pending taskId list returned by kitsune_ask_agents.",
+        },
+        timeoutSec: {
+          type: "number",
+          description: "Optional wait window in seconds (5-120, default 45).",
+        },
+      },
+      required: ["taskIds"],
+      additionalProperties: false,
+    },
+    async execute(toolCallId, params, signal) {
+      if (!currentPolicy.bridgeEnabled || !currentPolicy.allowExecute) {
+        return {
+          content: [{ type: "text", text: "Execute task tools are disabled for this session." }],
+          details: {},
+          isError: true,
+        };
+      }
+      const resp = await fetch(`${bridgeUrl}/api/v1/tools/call`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${instanceToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          toolCallId,
+          tool: "kitsune_wait_agent_tasks",
+          arguments: params || {},
+        }),
+        signal,
+      });
+      const text = await resp.text();
+      return {
+        content: [{ type: "text", text }],
+        details: { toolCallId, status: resp.status },
+        isError: !resp.ok,
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "kitsune_cancel_agent_task",
+    label: "Kitsune Cancel Agent Task",
+    defaultActive: false,
+    description:
+      "Cancel a running asynchronous Kitsune execute task and immediately release its workspace write lease.",
+    promptSnippet: "Cancel a pending Kitsune execute task",
+    parameters: {
+      type: "object",
+      properties: {
+        taskId: {
+          type: "string",
+          description: "The pending taskId to cancel.",
+        },
+      },
+      required: ["taskId"],
+      additionalProperties: false,
+    },
+    async execute(toolCallId, params, signal) {
+      if (!currentPolicy.bridgeEnabled || !currentPolicy.allowExecute) {
+        return {
+          content: [{ type: "text", text: "Execute task tools are disabled for this session." }],
+          details: {},
+          isError: true,
+        };
+      }
+      const resp = await fetch(`${bridgeUrl}/api/v1/tools/call`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${instanceToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          toolCallId,
+          tool: "kitsune_cancel_agent_task",
+          arguments: params || {},
+        }),
+        signal,
+      });
+      const text = await resp.text();
+      return {
+        content: [{ type: "text", text }],
+        details: { toolCallId, status: resp.status },
+        isError: !resp.ok,
+      };
+    },
+  });
+
   pi.on("session_start", async () => {
     baselineTools = pi.getActiveTools().filter((n) => !BRIDGE_TOOLS.has(n));
     if (currentPolicy.accessMode === "read_only") {
@@ -242,6 +352,7 @@ export default function kitsuneControlExt(pi) {
           accessMode: remote.accessMode === "read_only" ? "read_only" : "read_write",
           confineToCwd: Boolean(remote.confineToCwd ?? envConfineCwd),
           bridgeEnabled: Boolean(remote.bridgeEnabled),
+          allowExecute: Boolean(remote.allowExecute),
           readonlyAllowTools: Array.isArray(remote.readonlyAllowTools)
             ? remote.readonlyAllowTools
             : DEFAULT_READONLY_TOOLS,
@@ -255,6 +366,7 @@ export default function kitsuneControlExt(pi) {
         ...currentPolicy,
         accessMode: stayReadOnly ? "read_only" : currentPolicy.accessMode,
         bridgeEnabled: false,
+        allowExecute: false,
       };
     }
     applyToolsForPolicy(currentPolicy);

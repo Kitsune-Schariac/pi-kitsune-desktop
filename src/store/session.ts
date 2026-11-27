@@ -963,7 +963,7 @@ export const useSessionStore = create<SessionStore>((set, get) => {
         }
         case "user_prompt": {
           const cur = get().sessions[sessionId];
-          if (!cur) break;
+          if (!cur || cur.hidden) break;
           if (cur.promptRequests.some((r) => r.id === event.request.id)) break;
           patch(sessionId, { promptRequests: [...cur.promptRequests, event.request] });
           break;
@@ -980,7 +980,7 @@ export const useSessionStore = create<SessionStore>((set, get) => {
         }
         case "permission_request": {
           const cur = get().sessions[sessionId];
-          if (!cur) break;
+          if (!cur || cur.hidden) break;
           patch(sessionId, { permissionRequests: [...cur.permissionRequests, event.request] });
           break;
         }
