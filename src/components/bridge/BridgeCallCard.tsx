@@ -12,6 +12,7 @@ import {
   Clock,
   Eye,
   Lock,
+  MessageSquarePlus,
   Send,
   Square,
   Wrench,
@@ -87,13 +88,24 @@ export const BridgeCallCard = memo(function BridgeCallCard({
     await useSessionStore.getState().sendPrompt(call.ownerSessionId, text);
   };
 
+  const handleContinueInNewSession = async () => {
+    const owner = useSessionStore.getState().sessions[call.ownerSessionId];
+    const cwd = owner?.cwd;
+    if (!cwd) return;
+    try {
+      await useSessionStore.getState().startSession(cwd, { agentKind: call.targetKind });
+    } catch {
+      /* startSession 内部已提示 */
+    }
+  };
+
   if (call.dismissed) {
     return null;
   }
 
   return (
     <section
-      className="my-3 overflow-hidden rounded-xl border border-edge bg-card shadow-[var(--shadow-sm)]"
+      className="my-3 overflow-hidden rounded-lg border border-edge bg-card shadow-sm"
       aria-label={`跨 Agent 调用：${targetLabel}`}
     >
       {/* 顶栏：来源 → 目标 + 只读锁标 + 状态 + 耗时 + 操作按钮 */}
@@ -105,18 +117,18 @@ export const BridgeCallCard = memo(function BridgeCallCard({
           className="flex min-w-0 flex-1 items-center gap-2 text-left"
         >
           {expanded ? (
-            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-fg-4" />
+            <ChevronDown className="h-[14px] w-[14px] shrink-0 text-fg-4" />
           ) : (
-            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-fg-4" />
+            <ChevronRight className="h-[14px] w-[14px] shrink-0 text-fg-4" />
           )}
           {isRunning ? (
             <span className="live-dot" />
           ) : call.status === "ok" ? (
-            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-ok" />
+            <CheckCircle2 className="h-[14px] w-[14px] shrink-0 text-ok" />
           ) : call.status === "cancelled" ? (
-            <Ban className="h-3.5 w-3.5 shrink-0 text-fg-4" />
+            <Ban className="h-[14px] w-[14px] shrink-0 text-fg-4" />
           ) : (
-            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-err" />
+            <AlertCircle className="h-[14px] w-[14px] shrink-0 text-err" />
           )}
 
           <span className="flex shrink-0 items-center gap-1">
@@ -131,10 +143,10 @@ export const BridgeCallCard = memo(function BridgeCallCard({
 
           {call.mode === "read_only" && (
             <span
-              className="inline-flex shrink-0 items-center gap-1 rounded bg-fg/[0.05] px-1.5 py-0.5 text-meta text-fg-3"
+              className="inline-flex shrink-0 items-center gap-1 rounded bg-fg/[0.05] px-2 py-1 text-meta text-fg-3"
               title="只读安全边界：禁止改文件与执行写命令"
             >
-              <Lock className="h-2.5 w-2.5" />
+              <Lock className="h-3 w-3" />
               只读
             </span>
           )}
@@ -165,7 +177,7 @@ export const BridgeCallCard = memo(function BridgeCallCard({
               className="inline-flex h-6 items-center gap-1 rounded-md bg-[color-mix(in_srgb,var(--err)_12%,transparent)] px-2 text-meta font-medium text-err transition-colors duration-fast ease-out hover:bg-[color-mix(in_srgb,var(--err)_20%,transparent)]"
               title="立即停止此次跨 Agent 调用"
             >
-              <Square className="h-2.5 w-2.5 fill-current" />
+              <Square className="h-[10px] w-[10px] fill-current" />
               停止
             </button>
           )}
@@ -174,10 +186,10 @@ export const BridgeCallCard = memo(function BridgeCallCard({
 
       {/* 主体：问题摘要 + 工具/真实用量元信息 + 正文/流式预览 */}
       {expanded && (
-        <div className="space-y-2.5 px-3.5 py-3">
+        <div className="space-y-3 px-4 py-3">
           {call.promptPreview && (
-            <div className="rounded-lg bg-well px-2.5 py-1.5 text-meta text-fg-3">
-              <span className="mr-1.5 font-medium text-fg-4">问题</span>
+            <div className="rounded-md bg-well px-3 py-2 text-meta text-fg-3">
+              <span className="mr-2 font-medium text-fg-4">问题</span>
               <span className="break-words">{call.promptPreview}</span>
             </div>
           )}
@@ -205,8 +217,8 @@ export const BridgeCallCard = memo(function BridgeCallCard({
           ) : null}
 
           {call.error && (
-            <div className="flex items-start gap-1.5 rounded-lg bg-[color-mix(in_srgb,var(--err)_8%,transparent)] px-2.5 py-2 text-label text-err">
-              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <div className="flex items-start gap-2 rounded-md bg-[color-mix(in_srgb,var(--err)_8%,transparent)] px-3 py-2 text-label text-err">
+              <AlertCircle className="mt-1 h-[14px] w-[14px] shrink-0" />
               <span className="break-words">{call.error}</span>
             </div>
           )}
@@ -215,10 +227,10 @@ export const BridgeCallCard = memo(function BridgeCallCard({
           {!isRunning && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-line pt-2 text-meta tabular-nums text-fg-4">
               {call.toolSummary.length > 0 && (
-                <span className="inline-flex flex-wrap items-center gap-1.5">
+                <span className="inline-flex flex-wrap items-center gap-2">
                   <Wrench className="h-3 w-3 shrink-0" />
                   {call.toolSummary.slice(0, 5).map((t) => (
-                    <span key={t.name} className="rounded bg-well px-1.5 py-0.5 font-mono text-fg-3">
+                    <span key={t.name} className="rounded bg-well px-2 py-1 font-mono text-fg-3">
                       {t.name}×{t.count}
                     </span>
                   ))}
@@ -237,12 +249,27 @@ export const BridgeCallCard = memo(function BridgeCallCard({
             </div>
           )}
 
+          {/* 桥接调用支持一键「在新会话继续对话」 */}
+          {call.kind === "bridge" && !isRunning && (
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => void handleContinueInNewSession()}
+                className="inline-flex h-7 items-center gap-2 rounded-md border border-line bg-well px-3 text-label text-fg-2 transition-colors duration-fast ease-out hover:bg-hover hover:text-fg"
+                title={`以 ${targetLabel} 在当前项目目录开启新会话继续讨论`}
+              >
+                <MessageSquarePlus className="h-[14px] w-[14px]" />
+                用 {targetLabel} 开新会话继续
+              </button>
+            </div>
+          )}
+
           {/* 场景 2a 显式召唤闭环操作：发给主 Agent / 忽略 */}
           {call.kind === "summon" && !isRunning && (
             <div className="flex items-center justify-end gap-2 pt-1">
               {call.adopted ? (
                 <span className="inline-flex items-center gap-1 text-meta text-ok">
-                  <Check className="h-3.5 w-3.5" />
+                  <Check className="h-[14px] w-[14px]" />
                   已发给主 Agent
                 </span>
               ) : (
@@ -250,16 +277,16 @@ export const BridgeCallCard = memo(function BridgeCallCard({
                   <button
                     type="button"
                     onClick={() => dismissCall(call.callId)}
-                    className="inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-label text-fg-3 transition-colors duration-fast ease-out hover:bg-hover hover:text-fg"
+                    className="inline-flex h-7 items-center gap-1 rounded-md px-3 text-label text-fg-3 transition-colors duration-fast ease-out hover:bg-hover hover:text-fg"
                   >
-                    <X className="h-3.5 w-3.5" />
+                    <X className="h-[14px] w-[14px]" />
                     忽略
                   </button>
                   {call.reply.trim().length > 0 && (
                     <button
                       type="button"
                       onClick={() => void handleAdopt()}
-                      className="inline-flex h-7 items-center gap-1.5 rounded-md bg-accent px-3 text-label font-medium text-on-accent transition-opacity duration-fast ease-out hover:opacity-90"
+                      className="inline-flex h-7 items-center gap-2 rounded-md bg-accent px-3 text-label font-medium text-on-accent transition-opacity duration-fast ease-out hover:opacity-90"
                     >
                       <Send className="h-3 w-3" />
                       将结论发给主 Agent

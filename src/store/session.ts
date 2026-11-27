@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
 import { useProjectsStore, pathEq } from "./projects";
 import { useGitStore } from "./git";
+import { useBridgeStore } from "./bridge";
 import { hasTerminalMarkup, stripTerminalMarkup } from "../lib/sanitize";
 import { startRound, dropSession, resetLive, noteDelta, settle, liveSpeedFor, finishRound } from "../lib/speedLive";
 import type { UiNotification, UiRequest } from "../lib/pi";
@@ -269,6 +270,7 @@ export const useSessionStore = create<SessionStore>((set, get) => {
           entries?: unknown[];
           plan?: PlanSnapshot | null;
           notice?: string | null;
+          bridgeEnabled?: boolean;
         }>("start_session", {
           cwd,
           agentKind: requestedKind,
@@ -278,6 +280,10 @@ export const useSessionStore = create<SessionStore>((set, get) => {
           sessionPath,
         });
         const id = data.sessionId;
+        if (typeof data.bridgeEnabled === "boolean") {
+          useBridgeStore.getState().recordSessionBridgeState(id, data.bridgeEnabled);
+        }
+        void useBridgeStore.getState().loadHistoryForSession(id);
         const resolvedSessionPath = data.sessionPath ?? sessionPath;
         const agentKind = normalizeAgentKind(data.agentKind ?? requestedKind);
         const capabilities = data.capabilities ?? PI_CAPABILITIES;

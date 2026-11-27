@@ -1,8 +1,14 @@
-// 跨 Agent 召唤 / 桥接调用与进程预算 store
+// 跨 Agent 召唤 / 桥接调用、配置与进程预算 store
 import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
 import type { AgentKind } from "../lib/agent";
-import type { BridgeCallRecord, BridgeEvent, RuntimeBudget } from "../lib/bridge";
+import type {
+  BridgeCallRecord,
+  BridgeConfig,
+  BridgeEvent,
+  BridgeHistoryRecord,
+  RuntimeBudget,
+} from "../lib/bridge";
 import { useSessionStore } from "./session";
 import { useUiStore } from "./ui";
 
@@ -10,6 +16,13 @@ interface BridgeStore {
   callsById: Record<string, BridgeCallRecord>;
   /** 每个主会话对应的调用 ID 顺序列表 */
   orderByOwner: Record<string, string[]>;
+  /** `toolCallId -> callId[]` 索引（支持并行多目标扇出绑定到同一主会话工具步） */
+  callIdsByToolCallId: Record<string, string[]>;
+  /** 会话级桥接开关镜像 */
+  sessionBridgeEnabled: Record<string, boolean>;
+  /** 全局桥接配置 (`~/.pi-kitsune/bridge-config.json`) */
+  config: BridgeConfig | null;
+  configLoading: boolean;
   /** 检查器「代理」页签当前下钻查看的调用 ID */
   selectedWorkerCallId: string | null;
   /** 全局运行中进程预算 */
@@ -30,11 +43,23 @@ interface BridgeStore {
   clearWorkerInspector: () => void;
   refreshBudget: () => Promise<void>;
   reclaimIdleWorkers: () => Promise<number>;
+  loadConfig: () => Promise<BridgeConfig | null>;
+  saveConfig: (config: BridgeConfig) => Promise<BridgeConfig>;
+  recordSessionBridgeState: (sessionId: string, enabled: boolean) => void;
+  setSessionBridgeEnabled: (
+    sessionId: string,
+    enabled: boolean,
+  ) => Promise<{ enabled: boolean; effectiveTiming: "next_turn" | "new_session" }>;
+  loadHistoryForSession: (ownerSessionId: string) => Promise<void>;
 }
 
 export const useBridgeStore = create<BridgeStore>((set, get) => ({
   callsById: {},
   orderByOwner: {},
+  callIdsByToolCallId: {},
+  sessionBridgeEnabled: {},
+  config: null,
+  configLoading: false,
   selectedWorkerCallId: null,
   budget: null,
   reclaiming: false,
@@ -72,9 +97,20 @@ export const useBridgeStore = create<BridgeStore>((set, get) => ({
         };
         const prevOrder = state.orderByOwner[ev.ownerSessionId] ?? [];
         const nextOrder = prevOrder.includes(ev.callId) ? prevOrder : [...prevOrder, ev.callId];
+        let nextToolMap = state.callIdsByToolCallId;
+        if (ev.toolCallId) {
+          const prevIds = state.callIdsByToolCallId[ev.toolCallId] ?? [];
+          if (!prevIds.includes(ev.callId)) {
+            nextToolMap = {
+              ...state.callIdsByToolCallId,
+              [ev.toolCallId]: [...prevIds, ev.callId],
+            };
+          }
+        }
         return {
           callsById: { ...state.callsById, [ev.callId]: rec },
           orderByOwner: { ...state.orderByOwner, [ev.ownerSessionId]: nextOrder },
+          callIdsByToolCallId: nextToolMap,
         };
       });
       void get().refreshBudget();
@@ -189,6 +225,95 @@ export const useBridgeStore = create<BridgeStore>((set, get) => ({
       return count;
     } finally {
       set({ reclaiming: false });
+    }
+  },
+
+  loadConfig: async () => {
+    set({ configLoading: true });
+    try {
+      const cfg = await invoke<BridgeConfig>("read_bridge_config");
+      set({ config: cfg, configLoading: false });
+      return cfg;
+    } catch {
+      set({ configLoading: false });
+      return null;
+    }
+  },
+
+  saveConfig: async (config) => {
+    const saved = await invoke<BridgeConfig>("write_bridge_config", { config });
+    set({ config: saved });
+    return saved;
+  },
+
+  recordSessionBridgeState: (sessionId, enabled) =>
+    set((state) => ({
+      sessionBridgeEnabled: { ...state.sessionBridgeEnabled, [sessionId]: enabled },
+    })),
+
+  setSessionBridgeEnabled: async (sessionId, enabled) => {
+    const res = await invoke<{ enabled: boolean; effectiveTiming: "next_turn" | "new_session" }>(
+      "set_session_bridge_enabled",
+      { sessionId, enabled },
+    );
+    set((state) => ({
+      sessionBridgeEnabled: { ...state.sessionBridgeEnabled, [sessionId]: res.enabled },
+    }));
+    return res;
+  },
+
+  loadHistoryForSession: async (ownerSessionId) => {
+    if (!ownerSessionId) return;
+    try {
+      const records = await invoke<BridgeHistoryRecord[]>("read_bridge_history", {
+        ownerSessionId,
+      });
+      if (!Array.isArray(records) || records.length === 0) return;
+      set((state) => {
+        const callsById = { ...state.callsById };
+        const prevOrder = [...(state.orderByOwner[ownerSessionId] ?? [])];
+        const callIdsByToolCallId = { ...state.callIdsByToolCallId };
+        for (const h of records) {
+          if (!callsById[h.callId]) {
+            callsById[h.callId] = {
+              callId: h.callId,
+              kind: h.kind,
+              ownerSessionId: h.ownerSessionId,
+              workerSessionId: h.workerSessionId,
+              callerKind: h.callerKind,
+              targetKind: h.targetKind,
+              mode: h.mode,
+              toolCallId: h.toolCallId ?? null,
+              promptPreview: h.promptPreview,
+              startedAt: h.startedAt,
+              finishedAt: h.finishedAt,
+              status: h.status,
+              reply: h.reply,
+              truncated: h.truncated,
+              toolSummary: h.toolSummary ?? [],
+              usage: h.usage ?? null,
+              durationMs: h.durationMs,
+              error: h.error ?? null,
+            };
+          }
+          if (!prevOrder.includes(h.callId)) {
+            prevOrder.push(h.callId);
+          }
+          if (h.toolCallId) {
+            const list = callIdsByToolCallId[h.toolCallId] ?? [];
+            if (!list.includes(h.callId)) {
+              callIdsByToolCallId[h.toolCallId] = [...list, h.callId];
+            }
+          }
+        }
+        return {
+          callsById,
+          orderByOwner: { ...state.orderByOwner, [ownerSessionId]: prevOrder },
+          callIdsByToolCallId,
+        };
+      });
+    } catch {
+      /* ignore */
     }
   },
 }));

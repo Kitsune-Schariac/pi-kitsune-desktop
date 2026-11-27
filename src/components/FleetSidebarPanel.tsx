@@ -274,14 +274,14 @@ export function FleetSidebarPanel({ onClose }: Props) {
 
           {/* 进程预算条：运行中进程 N/10 + 一键回收空闲 Worker */}
           {budget && (
-            <div className="flex items-center justify-between gap-2 border-t border-line bg-well/40 px-3 py-1.5 text-meta tabular-nums text-fg-3">
+            <div className="flex items-center justify-between gap-2 border-t border-line bg-well/40 px-3 py-2 text-meta tabular-nums text-fg-3">
               <span>
                 运行中进程{" "}
                 <b className={`font-mono font-medium ${budget.activeCount >= budget.maxCount ? "text-warn" : "text-fg"}`}>
                   {budget.activeCount}/{budget.maxCount}
                 </b>
                 {budget.idleWorkerCount > 0 && (
-                  <span className="ml-1.5 text-fg-4">({budget.idleWorkerCount} 空闲)</span>
+                  <span className="ml-2 text-fg-4">({budget.idleWorkerCount} 空闲)</span>
                 )}
               </span>
               <button
@@ -332,7 +332,7 @@ export function FleetSidebarPanel({ onClose }: Props) {
               <ChevronLeft className="h-4 w-4" />
             </button>
             {activeWorkerCall ? (
-              <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <div className="flex min-w-0 flex-1 items-center gap-2">
                 <StatusDot
                   state={activeWorkerCall.status}
                   active={activeWorkerCall.status === "running"}
@@ -349,7 +349,7 @@ export function FleetSidebarPanel({ onClose }: Props) {
                     onClick={() => void cancelCall(activeWorkerCall.callId)}
                     className="ml-auto inline-flex h-6 items-center gap-1 rounded bg-[color-mix(in_srgb,var(--err)_12%,transparent)] px-2 text-meta text-err hover:bg-[color-mix(in_srgb,var(--err)_20%,transparent)]"
                   >
-                    <Square className="h-2.5 w-2.5 fill-current" />
+                    <Square className="h-[10px] w-[10px] fill-current" />
                     停止
                   </button>
                 )}
@@ -359,7 +359,7 @@ export function FleetSidebarPanel({ onClose }: Props) {
             )}
           </div>
           {activeWorkerCall && (
-            <div className="flex items-center gap-2 bg-well px-3 py-1.5 text-meta text-fg-3">
+            <div className="flex items-center gap-2 bg-well px-3 py-2 text-meta text-fg-3">
               <Lock className="h-3 w-3 shrink-0" />
               <span>
                 {activeWorkerCall.kind === "summon" ? "显式只读召唤" : "跨 Agent 桥接咨询"} · 实时过程
@@ -495,7 +495,7 @@ function FleetList({
           <div className="px-1 text-meta font-semibold uppercase tracking-wide text-fg-4">
             跨 Agent 召唤 / 桥接 ({bridgeCalls.length})
           </div>
-          <div className="space-y-1.5">
+          <div className="space-y-2">
             {bridgeCalls.slice(0, 20).map((call) => {
               const running = call.status === "running";
               const dur = running ? Math.max(0, now - call.startedAt) : call.durationMs ?? 0;
@@ -504,9 +504,9 @@ function FleetList({
                   key={call.callId}
                   type="button"
                   onClick={() => onOpenWorker(call.callId)}
-                  className="tel-card flex w-full flex-col gap-1.5 text-left transition-colors duration-fast ease-out hover:border-line-2"
+                  className="tel-card flex w-full flex-col gap-2 text-left transition-colors duration-fast ease-out hover:border-line-2"
                 >
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-2">
                     <StatusDot state={call.status} active={running} />
                     <AgentBadge kind={call.callerKind} size="sm" />
                     <ArrowRight className="h-3 w-3 shrink-0 text-fg-4" />

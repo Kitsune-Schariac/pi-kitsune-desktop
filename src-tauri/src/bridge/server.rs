@@ -68,6 +68,7 @@ async fn write_json_response(stream: &mut TcpStream, status: u16, body: &Value) 
         403 => "Forbidden",
         404 => "Not Found",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         501 => "Not Implemented",
         _ => "Internal Server Error",
     };

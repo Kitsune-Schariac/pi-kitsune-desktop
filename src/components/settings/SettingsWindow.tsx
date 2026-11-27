@@ -1,12 +1,13 @@
 import { useEffect, useState } from "react";
-import { X, BarChart3, Palette, Activity, Boxes, Terminal, type LucideIcon } from "lucide-react";
+import { X, BarChart3, Palette, Activity, Boxes, Terminal, Network, type LucideIcon } from "lucide-react";
 import { TokenStatsPanel } from "./TokenStatsPanel";
 import { AppearancePanel } from "./AppearancePanel";
 import { BehaviorStatsPanel } from "./BehaviorStatsPanel";
 import { ModelsPanel } from "./ModelsPanel";
 import { AgentsPanel } from "./AgentsPanel";
+import { BridgePanel } from "./BridgePanel";
 
-type TabKey = "theme" | "agents" | "stats" | "behavior" | "models";
+type TabKey = "theme" | "agents" | "bridge" | "stats" | "behavior" | "models";
 
 /** 设置分区键: Rail 的「统计」「设置」入口直接定位到对应分区 */
 export type SettingsSection = TabKey;
@@ -14,6 +15,7 @@ export type SettingsSection = TabKey;
 const NAV_ITEMS: { key: TabKey; icon: LucideIcon; title: string; desc: string }[] = [
   { key: "theme", icon: Palette, title: "外观", desc: "日间 / 夜间 / 强调色" },
   { key: "agents", icon: Terminal, title: "Agent 运行时", desc: "CLI 检测 / 路径覆盖 / 默认权限" },
+  { key: "bridge", icon: Network, title: "跨 Agent 协作", desc: "自主桥接开关 / 伙伴目录 / 预算护栏" },
   { key: "models", icon: Boxes, title: "模型与供应商", desc: "PI 供应商 / 模型 / 新会话默认" },
   { key: "stats", icon: BarChart3, title: "Token 统计", desc: "用量与成本分布" },
   { key: "behavior", icon: Activity, title: "行为统计", desc: "轮次 / 工具 / 思考占比 (Pi)" },
@@ -96,6 +98,11 @@ export function SettingsWindow({
             {tab === "agents" && (
               <div className="h-full overflow-y-auto">
                 <AgentsPanel />
+              </div>
+            )}
+            {tab === "bridge" && (
+              <div className="h-full overflow-y-auto">
+                <BridgePanel />
               </div>
             )}
             {tab === "stats" && (

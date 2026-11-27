@@ -4,7 +4,10 @@ import {
 } from "lucide-react";
 import type { ChatEntry } from "../../store/session";
 import { useFleetStore } from "../../store/fleet";
+import { useBridgeStore } from "../../store/bridge";
 import { useUiStore } from "../../store/ui";
+import { isBridgeAskToolName } from "../../lib/bridge";
+import { BridgeCallCard } from "../bridge/BridgeCallCard";
 import {
   SUBAGENT_TOOLS, extractAgentFromArgs, extractResultText, extractSubagentDetails,
   formatDuration, groupStats, stepDiffStat, stepDuration, summarizeStep,
@@ -51,46 +54,62 @@ export const StepGroup = memo(function StepGroup({ entries, selectedId, revealSe
     .map(([name, count]) => (count > 1 ? `${name} ×${count}` : name))
     .join(" · ");
 
+  const callIdsByToolCallId = useBridgeStore((s) => s.callIdsByToolCallId);
+  const callsById = useBridgeStore((s) => s.callsById);
+  const matchedBridgeCalls = entries.flatMap((entry) => {
+    if (!isBridgeAskToolName(entry.toolName)) return [];
+    const tid = entry.toolCallId ?? entry.id;
+    const ids = callIdsByToolCallId[tid] ?? [];
+    return ids
+      .map((id) => callsById[id])
+      .filter((c): c is NonNullable<typeof c> => Boolean(c));
+  });
+
   return (
-    <section className={`steps${open ? " open" : ""}${stats.errors ? " has-err" : ""}`}>
-      <button
-        type="button"
-        className="steps-head"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <span className="steps-status" aria-hidden>
-          {stats.running ? (
-            <span className="live-dot" />
-          ) : stats.errors > 0 ? (
-            <X className="h-3 w-3" />
+    <div className="space-y-2">
+      <section className={`steps${open ? " open" : ""}${stats.errors ? " has-err" : ""}`}>
+        <button
+          type="button"
+          className="steps-head"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+        >
+          <span className="steps-status" aria-hidden>
+            {stats.running ? (
+              <span className="live-dot" />
+            ) : stats.errors > 0 ? (
+              <X className="h-3 w-3" />
+            ) : (
+              <Check className="h-3 w-3" />
+            )}
+          </span>
+          <span className="steps-title">
+            {stats.running ? "执行中" : "执行"} {entries.length} 步
+          </span>
+          <span className="steps-tools">{toolText}</span>
+          {stats.errors > 0 && <span className="steps-err">{stats.errors} 失败</span>}
+          {/* 运行中不写耗时: 组还没跑完, 写部分和只会误导 */}
+          {!stats.running && stats.total != null ? (
+            <span className="steps-dur">{formatDuration(stats.total)}</span>
           ) : (
-            <Check className="h-3 w-3" />
+            <span className="ml-auto" />
           )}
-        </span>
-        <span className="steps-title">
-          {stats.running ? "执行中" : "执行"} {entries.length} 步
-        </span>
-        <span className="steps-tools">{toolText}</span>
-        {stats.errors > 0 && <span className="steps-err">{stats.errors} 失败</span>}
-        {/* 运行中不写耗时: 组还没跑完, 写部分和只会误导 */}
-        {!stats.running && stats.total != null ? (
-          <span className="steps-dur">{formatDuration(stats.total)}</span>
-        ) : (
-          <span className="ml-auto" />
+          <ChevronDown className="chev h-[14px] w-[14px]" />
+        </button>
+        {open && (
+          <ol className="steps-list">
+            {entries.map((entry) => (
+              <li key={entry.id}>
+                <StepRow entry={entry} selected={entry.id === selectedId} onOpen={onStepClick} />
+              </li>
+            ))}
+          </ol>
         )}
-        <ChevronDown className="chev h-[14px] w-[14px]" />
-      </button>
-      {open && (
-        <ol className="steps-list">
-          {entries.map((entry) => (
-            <li key={entry.id}>
-              <StepRow entry={entry} selected={entry.id === selectedId} onOpen={onStepClick} />
-            </li>
-          ))}
-        </ol>
-      )}
-    </section>
+      </section>
+      {matchedBridgeCalls.map((call) => (
+        <BridgeCallCard key={call.callId} call={call} defaultExpanded />
+      ))}
+    </div>
   );
 }, sameGroupProps);
 

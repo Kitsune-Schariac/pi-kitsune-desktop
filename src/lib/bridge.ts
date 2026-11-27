@@ -16,6 +16,52 @@ export interface RuntimeBudget {
   idleWorkerCount: number;
 }
 
+export interface BridgePartnerConfig {
+  enabled: boolean;
+  defaultModel: string | null;
+  roleDescription: string;
+}
+
+export interface BridgeConfig {
+  enabled: boolean;
+  allowExecute: boolean;
+  maxDepth: number;
+  maxCallsPerTurn: number;
+  maxConcurrentTargets: number;
+  defaultTimeoutSec: number;
+  claudeWorkerMaxBudgetUsd: number;
+  partners: Record<string, BridgePartnerConfig>;
+}
+
+export interface BridgeHistoryRecord {
+  callId: string;
+  kind: BridgeCallKind;
+  ownerSessionId: string;
+  workerSessionId: string;
+  callerKind: AgentKind;
+  targetKind: AgentKind;
+  mode: BridgeAccessMode;
+  toolCallId?: string | null;
+  prompt: string;
+  promptPreview: string;
+  reply: string;
+  truncated: boolean;
+  toolSummary: ToolCountSummary[];
+  usage: MessageUsage | null;
+  durationMs: number;
+  status: Exclude<BridgeCallStatus, "running">;
+  error?: string | null;
+  startedAt: number;
+  finishedAt: number;
+}
+
+/** 识别各后端（Pi / Codex / Claude MCP / Agy ACP）的 Kitsune 桥接咨询工具名 */
+export function isBridgeAskToolName(name?: string | null): boolean {
+  if (!name) return false;
+  const low = name.toLowerCase();
+  return low === "kitsune_ask_agents" || low.endsWith("kitsune_ask_agents");
+}
+
 export interface BridgeCallRecord {
   callId: string;
   kind: BridgeCallKind;

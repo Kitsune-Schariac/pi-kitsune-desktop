@@ -94,11 +94,14 @@ async fn start_session(
     permission_mode: Option<String>,
     session_path: Option<String>,
     session_id: Option<String>,
+    bridge_enabled: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     let kind = agent_kind.unwrap_or(AgentKind::Pi);
     let session_id = session_id.unwrap_or_else(|| format!("sess_{}", now_ms()));
     let runtime_id = format!("rt_{session_id}");
     let cfg = agents_config::load_agents_config();
+    let bridge_cfg = bridge::config::load_bridge_config();
+    let want_bridge = bridge_enabled.unwrap_or(bridge_cfg.enabled);
     let pool = state.inner();
 
     match kind {
@@ -148,7 +151,7 @@ async fn start_session(
                             role: SessionRole::UserPrimary,
                             access_mode: AccessMode::ReadWrite,
                             confine_to_cwd: false,
-                            bridge_enabled: false,
+                            bridge_enabled: want_bridge,
                         },
                     );
                     let opts = SpawnOptions {
@@ -190,7 +193,7 @@ async fn start_session(
                         b.role = SessionRole::UserPrimary;
                         b.access_mode = AccessMode::ReadWrite;
                         b.confine_to_cwd = false;
-                        b.bridge_enabled = false;
+                        b.bridge_enabled = want_bridge;
                     });
                 }
             }
@@ -250,7 +253,7 @@ async fn start_session(
                             role: SessionRole::UserPrimary,
                             access_mode: AccessMode::ReadWrite,
                             confine_to_cwd: false,
-                            bridge_enabled: false,
+                            bridge_enabled: want_bridge,
                         },
                     );
                     let opts = SpawnOptions {
@@ -279,6 +282,7 @@ async fn start_session(
                 "capabilities": capabilities,
                 "entries": entries,
                 "plan": initial_plan,
+                "bridgeEnabled": want_bridge,
             }))
         }
         AgentKind::Claude => {
@@ -295,7 +299,51 @@ async fn start_session(
             };
             let mode = permission_mode.unwrap_or_else(|| cfg.claude_default_permission_mode.clone());
             let sink = pool.event_hub.sink(session_id.clone());
-            let claude = ClaudeBackend::spawn(
+
+            let mut spawn_opts = SpawnOptions::default();
+            let mut instance_token: Option<String> = None;
+            let mut active_bridge = false;
+            if want_bridge {
+                if let (Some(url), Ok(shim)) = (
+                    pool.bridge_base_url(),
+                    bridge::history::resolve_bridge_shim_path(),
+                ) {
+                    if let Ok(mcp_path) =
+                        bridge::history::write_keyless_claude_mcp_config(&runtime_id, &shim)
+                    {
+                        let tok = generate_instance_token();
+                        pool.register_token(
+                            tok.clone(),
+                            TokenBinding {
+                                runtime_id: runtime_id.clone(),
+                                session_id: session_id.clone(),
+                                agent_kind: AgentKind::Claude,
+                                cwd: cwd.clone(),
+                                role: SessionRole::UserPrimary,
+                                access_mode: AccessMode::ReadWrite,
+                                confine_to_cwd: false,
+                                bridge_enabled: true,
+                            },
+                        );
+                        spawn_opts.bridge_url = Some(url);
+                        spawn_opts.instance_token = Some(tok.clone());
+                        spawn_opts.claude_mcp_config_path =
+                            Some(mcp_path.to_string_lossy().to_string());
+                        spawn_opts.claude_allowed_tools =
+                            Some("mcp__kitsune_bridge__*".to_string());
+                        if let Ok(hint_path) = bridge::history::ensure_bridge_hint_file(
+                            bridge::tools::BRIDGE_INSTRUCTIONS,
+                        ) {
+                            spawn_opts.claude_append_system_prompt_file =
+                                Some(hint_path.to_string_lossy().to_string());
+                        }
+                        instance_token = Some(tok);
+                        active_bridge = true;
+                    }
+                }
+            }
+
+            let claude = match ClaudeBackend::spawn(
                 sink,
                 cwd.clone(),
                 model,
@@ -303,15 +351,24 @@ async fn start_session(
                 resume_id,
                 session_path,
                 cfg.claude_path.clone(),
-                SpawnOptions::default(),
+                spawn_opts,
             )
-            .await?;
+            .await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    if let Some(ref tok) = instance_token {
+                        pool.remove_token(tok);
+                    }
+                    return Err(e);
+                }
+            };
             let runtime = AgentRuntime::Claude(claude);
             let capabilities = runtime.capabilities();
             let slot = Arc::new(SessionSlot {
                 session_id: session_id.clone(),
                 runtime_id,
-                instance_token: None,
+                instance_token,
                 agent_kind: AgentKind::Claude,
                 cwd,
                 role: SessionRole::UserPrimary,
@@ -332,18 +389,64 @@ async fn start_session(
                 "permissionMode": mode,
                 "entries": entries,
                 "plan": initial_plan,
+                "bridgeEnabled": active_bridge,
             }))
         }
         AgentKind::Agy => {
             let sink = pool.event_hub.sink(session_id.clone());
-            let mut acp = AcpBackend::spawn(
+            let mut spawn_opts = SpawnOptions::default();
+            let mut instance_token: Option<String> = None;
+            let mut active_bridge = false;
+            if want_bridge {
+                if let (Some(url), Ok(shim)) = (
+                    pool.bridge_base_url(),
+                    bridge::history::resolve_bridge_shim_path(),
+                ) {
+                    let tok = generate_instance_token();
+                    pool.register_token(
+                        tok.clone(),
+                        TokenBinding {
+                            runtime_id: runtime_id.clone(),
+                            session_id: session_id.clone(),
+                            agent_kind: AgentKind::Agy,
+                            cwd: cwd.clone(),
+                            role: SessionRole::UserPrimary,
+                            access_mode: AccessMode::ReadWrite,
+                            confine_to_cwd: false,
+                            bridge_enabled: true,
+                        },
+                    );
+                    spawn_opts.acp_mcp_servers = vec![serde_json::json!({
+                        "name": "kitsune_bridge",
+                        "command": shim.to_string_lossy(),
+                        "args": [],
+                        "env": [
+                            { "name": "KITSUNE_BRIDGE_URL", "value": url },
+                            { "name": "KITSUNE_INSTANCE_TOKEN", "value": tok }
+                        ]
+                    })];
+                    spawn_opts.acp_auto_allow_bridge_mcp = true;
+                    instance_token = Some(tok);
+                    active_bridge = true;
+                }
+            }
+            let mut acp = match AcpBackend::spawn(
                 sink,
                 cwd.clone(),
                 AcpLaunchSpec::agy(cfg.agy_path.clone()),
                 session_path,
-                SpawnOptions::default(),
+                spawn_opts,
             )
-            .await?;
+            .await
+            {
+                Ok(a) => a,
+                Err(e) => {
+                    if let Some(ref tok) = instance_token {
+                        pool.remove_token(tok);
+                    }
+                    return Err(e);
+                }
+            };
             let entries = acp.take_initial_entries();
             let initial_plan = acp.take_initial_plan();
             let resolved_session_path = acp.session_path();
@@ -357,7 +460,7 @@ async fn start_session(
             let slot = Arc::new(SessionSlot {
                 session_id: session_id.clone(),
                 runtime_id,
-                instance_token: None,
+                instance_token,
                 agent_kind: AgentKind::Agy,
                 cwd,
                 role: SessionRole::UserPrimary,
@@ -378,6 +481,7 @@ async fn start_session(
                 "sessionPath": resolved_session_path,
                 "entries": entries,
                 "plan": initial_plan,
+                "bridgeEnabled": active_bridge,
             }))
         }
         AgentKind::Codex => {
@@ -418,16 +522,110 @@ async fn start_session(
             let mode =
                 permission_mode.unwrap_or_else(|| cfg.codex_default_permission_mode.clone());
             let sink = pool.event_hub.sink(session_id.clone());
-            let mut codex = CodexBackend::spawn(
+
+            let mut spawn_opts = SpawnOptions::default();
+            let mut instance_token: Option<String> = None;
+            let mut dyn_handler: Option<backends::codex::DynamicToolHandler> = None;
+            let mut active_bridge = false;
+
+            if want_bridge {
+                if resume_tid.is_none() {
+                    // Stage 1 D1/D2 实测：新线程优先走进程内 dynamicTools，零外部进程开销
+                    spawn_opts.codex_dynamic_tools =
+                        Some(bridge::tools::codex_dynamic_tool_definitions());
+                    spawn_opts.codex_developer_instructions =
+                        Some(bridge::tools::BRIDGE_INSTRUCTIONS.to_string());
+                    let app_c = app.clone();
+                    let pool_c = Arc::clone(pool);
+                    let sid_c = session_id.clone();
+                    let cwd_c = cwd.clone();
+                    dyn_handler = Some(Arc::new(move |call_id, tool_name, arguments| {
+                        let app_c = app_c.clone();
+                        let pool_c = Arc::clone(&pool_c);
+                        let sid_c = sid_c.clone();
+                        let cwd_c = cwd_c.clone();
+                        Box::pin(async move {
+                            let caller = bridge::tools::CallerContext {
+                                session_id: sid_c.clone(),
+                                agent_kind: AgentKind::Codex,
+                                cwd: cwd_c,
+                                depth: 0,
+                                session_chain: vec![sid_c],
+                                bridge_enabled: true,
+                            };
+                            let (status, payload) = bridge::tools::dispatch_bridge_tool(
+                                &app_c,
+                                &pool_c,
+                                caller,
+                                Some(call_id),
+                                &tool_name,
+                                arguments,
+                            )
+                            .await;
+                            let text = serde_json::to_string(&payload)
+                                .unwrap_or_else(|_| "{}".to_string());
+                            (status < 400, text)
+                        })
+                    }));
+                    active_bridge = true;
+                } else if let (Some(url), Ok(shim)) = (
+                    pool.bridge_base_url(),
+                    bridge::history::resolve_bridge_shim_path(),
+                ) {
+                    // Stage 1 D3 实测：恢复线程不含 dynamicTools，改由 -c 临时注入 stdio MCP shim（零改 config.toml）
+                    let tok = generate_instance_token();
+                    pool.register_token(
+                        tok.clone(),
+                        TokenBinding {
+                            runtime_id: runtime_id.clone(),
+                            session_id: session_id.clone(),
+                            agent_kind: AgentKind::Codex,
+                            cwd: cwd.clone(),
+                            role: SessionRole::UserPrimary,
+                            access_mode: AccessMode::ReadWrite,
+                            confine_to_cwd: false,
+                            bridge_enabled: true,
+                        },
+                    );
+                    let shim_toml = serde_json::to_string(&shim.to_string_lossy().to_string())
+                        .unwrap_or_else(|_| "\"kitsune-mcp-bridge\"".into());
+                    spawn_opts.bridge_url = Some(url);
+                    spawn_opts.instance_token = Some(tok.clone());
+                    spawn_opts.codex_extra_config_args = vec![
+                        "-c".into(),
+                        format!("mcp_servers.kitsune_bridge.command={shim_toml}"),
+                        "-c".into(),
+                        "mcp_servers.kitsune_bridge.args=[]".into(),
+                        "-c".into(),
+                        "mcp_servers.kitsune_bridge.env_vars=[\"KITSUNE_BRIDGE_URL\",\"KITSUNE_INSTANCE_TOKEN\"]".into(),
+                        "-c".into(),
+                        "mcp_servers.kitsune_bridge.tool_timeout_sec=180".into(),
+                    ];
+                    instance_token = Some(tok);
+                    active_bridge = true;
+                }
+            }
+
+            let mut codex = match CodexBackend::spawn(
                 sink,
                 cwd.clone(),
                 model,
                 Some(mode),
                 session_path,
                 cfg.codex_path.clone(),
-                SpawnOptions::default(),
+                spawn_opts,
+                dyn_handler,
             )
-            .await?;
+            .await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    if let Some(ref tok) = instance_token {
+                        pool.remove_token(tok);
+                    }
+                    return Err(e);
+                }
+            };
             let tid = codex.thread_id().to_string();
             let entries = codex.take_initial_entries();
             let initial_plan = codex.take_initial_plan();
@@ -439,7 +637,7 @@ async fn start_session(
             let slot = Arc::new(SessionSlot {
                 session_id: session_id.clone(),
                 runtime_id,
-                instance_token: None,
+                instance_token,
                 agent_kind: AgentKind::Codex,
                 cwd,
                 role: SessionRole::UserPrimary,
@@ -461,6 +659,7 @@ async fn start_session(
                 "entries": entries,
                 "plan": initial_plan,
                 "notice": migration_notice,
+                "bridgeEnabled": active_bridge,
             }))
         }
     }
@@ -544,6 +743,26 @@ fn cancel_summon(state: State<'_, SharedRuntime>, call_id: String) -> bool {
     state.cancel_call(&call_id)
 }
 
+/// 切换指定会话的跨 Agent 自主桥接开关（Pi 下轮热生效；Claude/Codex/Agy 诚实告知需新会话生效）。
+#[tauri::command]
+fn set_session_bridge_enabled(
+    state: State<'_, SharedRuntime>,
+    session_id: String,
+    enabled: bool,
+) -> Result<serde_json::Value, String> {
+    let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
+    state.update_session_policy(&session_id, None, None, Some(enabled));
+    let timing = if slot.agent_kind == AgentKind::Pi {
+        "next_turn"
+    } else {
+        "new_session"
+    };
+    Ok(serde_json::json!({
+        "enabled": enabled,
+        "effectiveTiming": timing,
+    }))
+}
+
 #[tauri::command]
 async fn send_prompt(
     state: State<'_, SharedRuntime>,
@@ -591,6 +810,7 @@ async fn send_follow_up(
 
 #[tauri::command]
 async fn stop_session(state: State<'_, SharedRuntime>, session_id: String) -> Result<(), String> {
+    bridge::tools::global_turn_budget().remove_session(&session_id);
     let _ = state.cancel_children_of(&session_id);
     let child_workers = state.take_workers_of_owner(&session_id);
     for w in child_workers {
@@ -791,10 +1011,18 @@ pub fn run() {
             let pool: SharedRuntime = Arc::new(RuntimePool::new(hub));
             app.manage(Arc::clone(&pool));
 
-            // 1. 拉起本地 127.0.0.1:0 控制面（供 Pi 控制扩展拉取策略及后续 Bridge 工具调用）
+            // 0. 启动时清理历史遗留的临时无密钥 MCP 配置文件
+            bridge::history::cleanup_stale_runtime_files();
+
+            // 1. 拉起本地 127.0.0.1:0 控制面（供 Pi 控制扩展与 kitsune-mcp-bridge 转发 2 工具引擎）
             let pool_for_srv = Arc::clone(&pool);
+            let app_for_srv = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                match bridge::server::start_bridge_server(pool_for_srv, None).await {
+                let dispatcher = bridge::tools::create_http_tool_dispatcher(
+                    app_for_srv,
+                    Arc::clone(&pool_for_srv),
+                );
+                match bridge::server::start_bridge_server(pool_for_srv, Some(dispatcher)).await {
                     Ok(h) => eprintln!("[bridge_server] 监听就绪: {}", h.base_url),
                     Err(e) => eprintln!("[bridge_server] 启动失败: {e}"),
                 }
@@ -832,6 +1060,9 @@ pub fn run() {
             start_session, send_prompt, abort_session, stop_session,
             send_steer, send_follow_up,
             summon_agent, cancel_summon, list_runtime_budget, reclaim_idle_workers,
+            set_session_bridge_enabled,
+            bridge::config::read_bridge_config, bridge::config::write_bridge_config,
+            bridge::history::read_bridge_history,
             get_state, get_available_models, set_model, cycle_model,
             set_thinking_level, cycle_thinking_level, get_available_thinking_levels,
             get_entries, get_session_stats, set_session_name,

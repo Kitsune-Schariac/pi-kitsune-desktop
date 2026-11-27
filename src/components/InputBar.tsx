@@ -870,7 +870,7 @@ export function InputBar({
           {(summonTarget || refs.length > 0) && (
             <div className="mb-2 flex flex-wrap gap-2">
               {summonTarget && (
-                <span className="flex h-7 items-center gap-1.5 rounded-full border border-line-2 bg-accent-soft pl-2 pr-1 text-label text-fg">
+                <span className="flex h-7 items-center gap-2 rounded-full border border-line-2 bg-accent-soft pl-2 pr-1 text-label text-fg">
                   <AgentBadge kind={summonTarget} size="sm" />
                   <Lock className="h-3 w-3 text-fg-3" />
                   <span>只读召唤 {AGENT_META[summonTarget]?.label ?? summonTarget}</span>

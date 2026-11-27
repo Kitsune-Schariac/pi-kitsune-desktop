@@ -264,6 +264,7 @@ pub async fn spawn_worker_slot(
                     None,
                     cfg.codex_path.clone(),
                     opts,
+                    None,
                 )
                 .await?;
                 let tid = codex.thread_id().to_string();

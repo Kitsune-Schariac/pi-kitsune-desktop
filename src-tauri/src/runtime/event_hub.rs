@@ -102,6 +102,9 @@ impl AgentEventHub {
     }
 
     pub fn publish(&self, session_id: &str, event: UnifiedEvent) {
+        if matches!(event, UnifiedEvent::TurnStart) {
+            crate::bridge::tools::global_turn_budget().on_turn_start(session_id);
+        }
         if let Some(ref app) = self.app {
             let _ = app.emit(
                 "agent_event",

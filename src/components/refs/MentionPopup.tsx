@@ -375,8 +375,8 @@ export function MentionPopup({ root, query, partners = [], onPick, onPickPartner
                       <span className="block truncate text-meta text-fg-4">{c.sub}</span>
                     </span>
                     {isPartner && (
-                      <span className="inline-flex shrink-0 items-center gap-1 rounded bg-fg/[0.05] px-1.5 py-0.5 text-[10px] text-fg-3">
-                        <Lock className="h-2.5 w-2.5" />
+                      <span className="inline-flex shrink-0 items-center gap-1 rounded bg-fg/[0.05] px-2 py-1 text-meta text-fg-3">
+                        <Lock className="h-3 w-3" />
                         只读
                       </span>
                     )}

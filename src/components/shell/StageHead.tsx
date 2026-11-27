@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { Folder, MoreHorizontal, PanelRight, X } from "lucide-react";
+import { Folder, MoreHorizontal, Network, PanelRight, X } from "lucide-react";
 import { useSessionStore } from "../../store/session";
+import { useBridgeStore } from "../../store/bridge";
 import { useUiStore } from "../../store/ui";
 import { Badge } from "../ui";
 import { AgentBadge } from "../AgentBadge";
@@ -21,9 +22,34 @@ export function StageHead() {
   );
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
   const stopSession = useSessionStore((s) => s.stopSession);
+  const notify = useSessionStore((s) => s.notify);
+  const sessionBridgeMap = useBridgeStore((s) => s.sessionBridgeEnabled);
+  const bridgeConfig = useBridgeStore((s) => s.config);
+  const setSessionBridgeEnabled = useBridgeStore((s) => s.setSessionBridgeEnabled);
   const inspectorOpen = useUiStore((s) => s.inspectorOpen);
   const setInspectorOpen = useUiStore((s) => s.setInspectorOpen);
   const [menuOpen, setMenuOpen] = useState(false);
+
+  const bridgeOn = activeSessionId
+    ? sessionBridgeMap[activeSessionId] ?? bridgeConfig?.enabled ?? false
+    : false;
+  const timingHint = active?.agentKind === "pi" ? "下轮生效" : "新会话生效";
+
+  const toggleBridge = async () => {
+    if (!activeSessionId || !active) return;
+    const next = !bridgeOn;
+    try {
+      const res = await setSessionBridgeEnabled(activeSessionId, next);
+      notify(
+        res.effectiveTiming === "next_turn"
+          ? `跨 Agent 桥接已${res.enabled ? "开启" : "关闭"}（下轮立即生效）`
+          : `跨 Agent 桥接状态已标记为${res.enabled ? "开启" : "关闭"}（${active.agentKind.toUpperCase()} 需在新建会话时生效；可在「设置 → 跨 Agent 协作」调整全局默认）`,
+        "info",
+      );
+    } catch (e) {
+      notify(`切换桥接状态失败: ${String(e)}`, "error");
+    }
+  };
 
   // Esc 关闭「更多」菜单 (与其它弹层一致的手感)
   useEffect(() => {
@@ -59,6 +85,21 @@ export function StageHead() {
       )}
 
       <div className="ml-auto flex shrink-0 items-center gap-1">
+        <button
+          type="button"
+          onClick={() => void toggleBridge()}
+          className={`flex h-7 items-center gap-2 rounded-md border px-2 text-meta transition duration-fast ease-out ${
+            bridgeOn
+              ? "border-line-2 bg-accent-soft text-fg"
+              : "border-transparent text-fg-3 hover:bg-hover hover:text-fg"
+          }`}
+          title={`跨 Agent 自主桥接：${bridgeOn ? "已开启" : "未开启"}（${timingHint}）`}
+          aria-pressed={bridgeOn}
+        >
+          <Network className="h-[14px] w-[14px] shrink-0" />
+          <span>桥接{bridgeOn ? "开" : "关"}</span>
+          <span className="hidden text-fg-4 sm:inline">· {timingHint}</span>
+        </button>
         <button
           onClick={() => setInspectorOpen(!inspectorOpen)}
           className={`grid h-8 w-8 place-items-center rounded-md transition duration-fast ease-out ${

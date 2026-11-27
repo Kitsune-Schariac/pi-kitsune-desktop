@@ -18,6 +18,7 @@ import { PermissionRequestModal } from "./components/PermissionRequestModal";
 import { FileViewer } from "./components/FileViewer";
 import { useThemeStore } from "./store/theme";
 import { useAgentsStore } from "./store/agents";
+import { useBridgeStore } from "./store/bridge";
 import { useGitStore } from "./store/git";
 import { useFleetStore } from "./store/fleet";
 import { useUiStore } from "./store/ui";
@@ -53,11 +54,12 @@ export default function App() {
   // 悬浮输入卡高度: 动态撑开消息区底部留白, 避免高输入框遮挡最后一条消息
   const [inputBarH, setInputBarH] = useState(0);
 
-  // 启动即加载侧边栏数据与本机 Agent 运行时探测
+  // 启动即加载侧边栏数据、本机 Agent 运行时探测与桥接全局配置
   useEffect(() => {
     loadProjects();
     useThemeStore.getState().init();
     void useAgentsStore.getState().loadAgents();
+    void useBridgeStore.getState().loadConfig();
   }, [loadProjects]);
 
   // 舰队初始快照: App 挂载拉一次 runs (后台 run 在 GUI 重启后仍可被发现, 检查器页签徽标用)

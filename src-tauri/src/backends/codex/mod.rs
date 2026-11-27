@@ -177,6 +177,17 @@ fn effort_levels_for_model(catalog: &[CodexModelEntry], model_id: Option<&str>) 
         .collect()
 }
 
+/// Codex `dynamicTools` 进程内回调（接收 `(call_id, tool_name, arguments)`，返回 `(success, reply_text)`）。
+pub type DynamicToolHandler = Arc<
+    dyn Fn(
+            String,
+            String,
+            Value,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = (bool, String)> + Send>>
+        + Send
+        + Sync,
+>;
+
 impl CodexBackend {
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn(
@@ -187,6 +198,7 @@ impl CodexBackend {
         resume_session_path: Option<String>,
         cli_override: Option<String>,
         opts: SpawnOptions,
+        dynamic_tool_handler: Option<DynamicToolHandler>,
     ) -> Result<Self, String> {
         let program = cli_override
             .as_deref()
@@ -268,6 +280,7 @@ impl CodexBackend {
 
         let sink_for_reader = sink.clone();
         let stdin_for_reader = stdin.clone();
+        let dyn_handler_for_reader = dynamic_tool_handler;
 
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
@@ -305,10 +318,73 @@ impl CodexBackend {
                                     }
                                 }
                             }
-                            // 2. ServerRequest (有 method 且有 id) → 权限审批 / 结构化提问 / 不支持兜底
+                            // 2. ServerRequest (有 method 且有 id) → 动态工具回调 / 权限审批 / 结构化提问 / 不支持兜底
                             (Some(m), Some(id_val)) => {
                                 let params = frame.get("params").cloned().unwrap_or(Value::Null);
-                                if m == "item/tool/requestUserInput" {
+                                if m == "item/tool/call" {
+                                    let call_id = params
+                                        .get("callId")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let tool_name = params
+                                        .get("tool")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let arguments = params
+                                        .get("arguments")
+                                        .cloned()
+                                        .unwrap_or_else(|| json!({}));
+                                    if let Some(ref handler) = dyn_handler_for_reader {
+                                        let h = Arc::clone(handler);
+                                        let stdin_c = stdin_for_reader.clone();
+                                        let sink_c = sink_for_reader.clone();
+                                        let id_c = id_val.clone();
+                                        // 异步执行，绝不阻塞 stdout 读循环（保证 turn/interrupt 与流式事件畅通）
+                                        tokio::spawn(async move {
+                                            sink_c.emit(UnifiedEvent::ToolStart {
+                                                tool_call_id: call_id.clone(),
+                                                tool_name: tool_name.clone(),
+                                                args: arguments.clone(),
+                                            });
+                                            let (ok, text) =
+                                                h(call_id.clone(), tool_name, arguments).await;
+                                            sink_c.emit(UnifiedEvent::ToolEnd {
+                                                tool_call_id: call_id,
+                                                is_error: !ok,
+                                                result: json!({
+                                                    "content": [{ "type": "text", "text": text }]
+                                                }),
+                                            });
+                                            let resp = json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id_c,
+                                                "result": {
+                                                    "contentItems": [{
+                                                        "type": "inputText",
+                                                        "text": text
+                                                    }],
+                                                    "success": ok
+                                                }
+                                            });
+                                            let _ = write_frame_raw(&stdin_c, &resp).await;
+                                        });
+                                    } else {
+                                        let err_resp = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id_val,
+                                            "result": {
+                                                "contentItems": [{
+                                                    "type": "inputText",
+                                                    "text": "Kitsune dynamic bridge tool handler not active"
+                                                }],
+                                                "success": false
+                                            }
+                                        });
+                                        let _ = write_frame_raw(&stdin_for_reader, &err_resp).await;
+                                    }
+                                } else if m == "item/tool/requestUserInput" {
                                     let key = format!(
                                         "cdx-prompt-{}",
                                         req_counter.fetch_add(1, Ordering::SeqCst)
