@@ -53,6 +53,8 @@ pub enum SessionRole {
         /// 会话身份链（防环按会话链判断，支持同后端不同模型委派）
         session_chain: Vec<String>,
         access_mode: AccessMode,
+        /// 异步持久子代理 ID（显式召唤 `summon_agent` 为 `None`）
+        subagent_id: Option<String>,
     },
     /// 场景 1 群聊成员会话
     RoomMember {
@@ -152,8 +154,8 @@ pub struct RuntimeBudget {
 struct PoolIndex {
     slots: HashMap<String, Arc<SessionSlot>>,
     tokens: HashMap<String, TokenBinding>,
-    /// call_id -> CancellationToken (供用户按 callId 精准停止显式召唤/桥接调用)
-    active_calls: HashMap<String, (String /* owner_session_id */, CancellationToken)>,
+    /// call_id -> (owner_session_id, is_subagent, CancellationToken)
+    active_calls: HashMap<String, (String, bool, CancellationToken)>,
 }
 
 impl PoolIndex {
@@ -265,7 +267,7 @@ impl RuntimePool {
         }
     }
 
-    /// 查找指定主会话可复用的空闲桥接 Worker 槽位。
+    /// 查找指定主会话可复用的空闲桥接 Worker 槽位（仅匹配临时召唤 Worker，不与持久子代理槽位串台）。
     pub fn find_reusable_worker(
         &self,
         owner_session_id: &str,
@@ -286,6 +288,7 @@ impl RuntimePool {
                         SessionRole::BridgeWorker {
                             owner_session_id: owner,
                             access_mode: am,
+                            subagent_id: None,
                             ..
                         } if owner == owner_session_id && *am == access_mode
                     )
@@ -293,7 +296,7 @@ impl RuntimePool {
             .cloned()
     }
 
-    /// 列出指定主会话当前可复用的桥接子会话（供 `kitsune_list_agents`）。
+    /// 列出指定主会话当前可复用的临时桥接子会话。
     pub fn list_reusable_workers_for_owner(&self, owner_session_id: &str) -> Vec<(String, AgentKind, AccessMode)> {
         let Ok(g) = self.index.read() else {
             return Vec::new();
@@ -304,6 +307,7 @@ impl RuntimePool {
                 SessionRole::BridgeWorker {
                     owner_session_id: owner,
                     access_mode,
+                    subagent_id: None,
                     ..
                 } if owner == owner_session_id => {
                     Some((slot.session_id.clone(), slot.agent_kind, *access_mode))
@@ -400,9 +404,19 @@ impl RuntimePool {
         owner_session_id: String,
         cancel_token: CancellationToken,
     ) {
+        self.register_active_call_with_kind(call_id, owner_session_id, false, cancel_token);
+    }
+
+    pub fn register_active_call_with_kind(
+        &self,
+        call_id: String,
+        owner_session_id: String,
+        is_subagent: bool,
+        cancel_token: CancellationToken,
+    ) {
         if let Ok(mut g) = self.index.write() {
             g.active_calls
-                .insert(call_id, (owner_session_id, cancel_token));
+                .insert(call_id, (owner_session_id, is_subagent, cancel_token));
         }
     }
 
@@ -414,7 +428,7 @@ impl RuntimePool {
 
     pub fn cancel_call(&self, call_id: &str) -> bool {
         if let Ok(g) = self.index.read() {
-            if let Some((_, tok)) = g.active_calls.get(call_id) {
+            if let Some((_, _, tok)) = g.active_calls.get(call_id) {
                 tok.cancel();
                 return true;
             }
@@ -422,11 +436,37 @@ impl RuntimePool {
         false
     }
 
-    /// 父会话中止或关闭时，自动级联取消由其派生的全部在途调用。
+    /// 仅取消由指定父会话发起的非持久子代理在途调用（供 `abort_session` 使用，不误杀后台长程子代理）。
+    pub fn cancel_ephemeral_children_of(&self, owner_session_id: &str) -> usize {
+        let mut count = 0;
+        if let Ok(g) = self.index.read() {
+            for (owner, is_subagent, tok) in g.active_calls.values() {
+                if owner == owner_session_id && !is_subagent {
+                    tok.cancel();
+                    count += 1;
+                }
+            }
+            for slot in g.slots.values() {
+                if let SessionRole::BridgeWorker {
+                    owner_session_id: owner,
+                    subagent_id: None,
+                    ..
+                } = &slot.role
+                {
+                    if owner == owner_session_id {
+                        slot.cancel_active();
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    /// 父会话关闭时，自动级联取消由其派生的全部在途调用（含显式召唤与子代理）。
     pub fn cancel_children_of(&self, owner_session_id: &str) -> usize {
         let mut count = 0;
         if let Ok(g) = self.index.read() {
-            for (owner, tok) in g.active_calls.values() {
+            for (owner, _, tok) in g.active_calls.values() {
                 if owner == owner_session_id {
                     tok.cancel();
                     count += 1;
@@ -551,7 +591,7 @@ impl RuntimePool {
     pub async fn stop_all(&self) {
         let slots: Vec<Arc<SessionSlot>> = {
             if let Ok(mut g) = self.index.write() {
-                for (_, tok) in g.active_calls.values() {
+                for (_, _, tok) in g.active_calls.values() {
                     tok.cancel();
                 }
                 g.active_calls.clear();

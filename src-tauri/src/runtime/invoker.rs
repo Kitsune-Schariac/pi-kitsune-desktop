@@ -41,7 +41,7 @@ pub struct ToolCountSummary {
     pub count: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct InvokeRequest {
     pub call_id: String,
     /// `"summon"` | `"bridge"` | `"room"`
@@ -60,6 +60,26 @@ pub struct InvokeRequest {
     pub claude_max_budget_usd: Option<f64>,
     pub cancel_token: CancellationToken,
     pub emit_bridge_events: bool,
+    /// 异步子代理 ID（持久多轮线程为 `Some(...)`，显式召唤为 `None`）
+    pub subagent_id: Option<String>,
+    /// 多轮续聊时复用已有专属槽位
+    pub preferred_slot: Option<Arc<SessionSlot>>,
+    /// 审批挂起状态变化回调（供 `SubagentManager` 同步 `WaitingApproval` / `Running`）
+    pub approval_observer: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+}
+
+impl std::fmt::Debug for InvokeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InvokeRequest")
+            .field("call_id", &self.call_id)
+            .field("invoke_kind", &self.invoke_kind)
+            .field("owner_session_id", &self.owner_session_id)
+            .field("target_kind", &self.target_kind)
+            .field("access_mode", &self.access_mode)
+            .field("timeout_sec", &self.timeout_sec)
+            .field("subagent_id", &self.subagent_id)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -71,6 +91,8 @@ pub struct InvokeOutput {
     pub mode: AccessMode,
     pub status: String, // "ok" | "error" | "timeout" | "cancelled"
     pub reply: String,
+    #[serde(skip_serializing)]
+    pub full_reply: String,
     pub truncated: bool,
     pub tool_summary: Vec<ToolCountSummary>,
     pub usage: Option<MessageUsage>,
@@ -185,6 +207,7 @@ pub async fn spawn_worker_slot(
         depth: req.depth,
         session_chain: chain,
         access_mode: req.access_mode,
+        subagent_id: req.subagent_id.clone(),
     };
 
     // 先登记 TokenBinding，确保子进程启动瞬间（如 Pi session_start）即可命中权威只读策略
@@ -351,22 +374,29 @@ pub async fn invoke_agent(
     let started = Instant::now();
     let started_ms = now_ms();
 
-    // 1. 复用空闲同槽位 Worker 或懒启动新 Worker
-    let slot = match pool.find_reusable_worker(
-        &req.owner_session_id,
-        req.target_kind,
-        req.access_mode,
-        &req.cwd,
-    ) {
-        Some(existing) => existing,
-        None => spawn_worker_slot(app, pool, &req).await?,
+    // 1. 优先使用调用方指定的专属槽位；临时召唤可复用空闲同槽位 Worker，持久子代理不跨任务混用
+    let slot = if let Some(pref) = req.preferred_slot.clone() {
+        pref
+    } else if req.subagent_id.is_none() {
+        match pool.find_reusable_worker(
+            &req.owner_session_id,
+            req.target_kind,
+            req.access_mode,
+            &req.cwd,
+        ) {
+            Some(existing) => existing,
+            None => spawn_worker_slot(app, pool, &req).await?,
+        }
+    } else {
+        spawn_worker_slot(app, pool, &req).await?
     };
     let worker_sid = slot.session_id.clone();
 
     let _busy_guard = BusyGuard::acquire(Arc::clone(&slot), req.cancel_token.clone())?;
-    pool.register_active_call(
+    pool.register_active_call_with_kind(
         req.call_id.clone(),
         req.owner_session_id.clone(),
+        req.subagent_id.is_some(),
         req.cancel_token.clone(),
     );
 
@@ -408,6 +438,7 @@ pub async fn invoke_agent(
             mode: req.access_mode,
             status: "error".into(),
             reply: String::new(),
+            full_reply: String::new(),
             truncated: false,
             tool_summary: Vec::new(),
             usage: None,
@@ -418,7 +449,7 @@ pub async fn invoke_agent(
         return Ok(out);
     }
 
-    // 3. 事件主循环：接收关键事件、只读自动拒批 / 可写就地透传审批、暂停净超时与取消级联拒批
+    // 3. 事件主循环：接收关键事件、只读自动拒批 / 可写就地透传审批、无活动超时重置与取消级联拒批
     let mut tool_counts: HashMap<String, u32> = HashMap::new();
     let mut usage: Option<MessageUsage> = None;
     let mut last_error: Option<String> = None;
@@ -426,17 +457,27 @@ pub async fn invoke_agent(
     let mut needs_destroy = false;
 
     let mut pending_rx = global_delegated_hub().subscribe_pending_count(&worker_sid);
-    let mut clock = PausableClock::new(Duration::from_secs(req.timeout_sec.clamp(10, 600)));
+    let mut clock = InactivityClock::new(Duration::from_secs(req.timeout_sec.clamp(5, 3600)));
+    let mut was_paused = false;
 
     loop {
         let paused = *pending_rx.borrow_and_update() > 0;
+        if paused != was_paused {
+            was_paused = paused;
+            if let Some(ref obs) = req.approval_observer {
+                obs(paused);
+            }
+        }
         clock.set_paused(paused);
         let sleep_left = clock.time_left();
         if let Some(left) = sleep_left {
             if left.is_zero() {
                 status = "timeout".into();
-                last_error = Some(format!("调用超时 ({}s)", req.timeout_sec));
-                auto_deny_pending_delegated(app, &slot, &worker_sid, "调用超时自动取消").await;
+                last_error = Some(format!(
+                    "无活动超时 ({}s 内未收到输出或工具事件)",
+                    req.timeout_sec
+                ));
+                auto_deny_pending_delegated(app, &slot, &worker_sid, "无活动超时自动取消").await;
                 needs_destroy = abort_and_wait_settle(&slot, &mut sub).await;
                 break;
             }
@@ -454,19 +495,26 @@ pub async fn invoke_agent(
             _ = req.cancel_token.cancelled() => {
                 status = "cancelled".into();
                 last_error = Some("已取消调用".into());
-                auto_deny_pending_delegated(app, &slot, &worker_sid, "父任务已取消").await;
+                auto_deny_pending_delegated(app, &slot, &worker_sid, "任务已取消").await;
                 needs_destroy = abort_and_wait_settle(&slot, &mut sub).await;
                 break;
             }
             _ = timeout_fut => {
                 status = "timeout".into();
-                last_error = Some(format!("调用超时 ({}s)", req.timeout_sec));
-                auto_deny_pending_delegated(app, &slot, &worker_sid, "调用超时自动取消").await;
+                last_error = Some(format!(
+                    "无活动超时 ({}s 内未收到输出或工具事件)",
+                    req.timeout_sec
+                ));
+                auto_deny_pending_delegated(app, &slot, &worker_sid, "无活动超时自动取消").await;
                 needs_destroy = abort_and_wait_settle(&slot, &mut sub).await;
                 break;
             }
             _ = pending_rx.changed(), if paused => {
-                // 待审批数量变化（用户已响应），下一轮循环立即恢复净超时计时
+                // 待审批数量变化（用户已响应），下一轮循环立即恢复并刷新无活动计时
+            }
+            Ok(()) = sub.activity_rx.changed() => {
+                let _ = *sub.activity_rx.borrow_and_update();
+                clock.kick();
             }
             ev_opt = sub.critical_rx.recv() => {
                 let Some(ev) = ev_opt else {
@@ -477,9 +525,14 @@ pub async fn invoke_agent(
                 };
                 match ev {
                     UnifiedEvent::ToolStart { tool_name, .. } => {
+                        clock.kick();
                         *tool_counts.entry(tool_name).or_insert(0) += 1;
                     }
+                    UnifiedEvent::ToolEnd { .. } => {
+                        clock.kick();
+                    }
                     UnifiedEvent::AssistantEnd { usage: u, error_message, .. } => {
+                        clock.kick();
                         if let Some(u) = u {
                             merge_usage(&mut usage, u);
                         }
@@ -585,6 +638,11 @@ pub async fn invoke_agent(
         }
     }
 
+    if was_paused {
+        if let Some(ref obs) = req.approval_observer {
+            obs(false);
+        }
+    }
     clear_pending_delegated_ui(app, &worker_sid);
     global_delegated_hub().cleanup_session(&worker_sid);
 
@@ -597,8 +655,9 @@ pub async fn invoke_agent(
         destroy_slot(pool, &worker_sid).await;
     }
 
+    let full_reply = raw_text.trim().to_string();
     let (reply, char_truncated) =
-        truncate_reply(raw_text.trim(), DEFAULT_REPLY_CHAR_LIMIT, &req.call_id);
+        truncate_reply(&full_reply, DEFAULT_REPLY_CHAR_LIMIT, &req.call_id);
     let mut tool_summary: Vec<ToolCountSummary> = tool_counts
         .into_iter()
         .map(|(name, count)| ToolCountSummary { name, count })
@@ -612,6 +671,7 @@ pub async fn invoke_agent(
         mode: req.access_mode,
         status,
         reply,
+        full_reply,
         truncated: char_truncated || acc_truncated_bytes > 0,
         tool_summary,
         usage,
@@ -622,7 +682,49 @@ pub async fn invoke_agent(
     Ok(out)
 }
 
-/// 可暂停净执行时钟：人工审批/提问期间冻结剩余预算，用户响应后从断点继续计时。
+/// 可重置、可暂停的无活动超时时钟（替代固定 600s 总时长死线）：
+/// - 只要子代理持续产出输出或工具事件，调用 `kick()` 重置无活动倒计时；
+/// - 在等待人工审批/提问期间通过 `set_paused(true)` 冻结，恢复后重新 `kick()`。
+pub struct InactivityClock {
+    timeout: Duration,
+    remaining: Duration,
+    active_since: Option<Instant>,
+}
+
+impl InactivityClock {
+    pub fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            remaining: timeout,
+            active_since: Some(Instant::now()),
+        }
+    }
+
+    pub fn kick(&mut self) {
+        self.remaining = self.timeout;
+        if self.active_since.is_some() {
+            self.active_since = Some(Instant::now());
+        }
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        if paused {
+            if let Some(since) = self.active_since.take() {
+                self.remaining = self.remaining.saturating_sub(since.elapsed());
+            }
+        } else if self.active_since.is_none() {
+            self.remaining = self.timeout;
+            self.active_since = Some(Instant::now());
+        }
+    }
+
+    pub fn time_left(&self) -> Option<Duration> {
+        self.active_since
+            .map(|since| self.remaining.saturating_sub(since.elapsed()))
+    }
+}
+
+/// 可暂停净执行时钟：人工审批/提问期间冻结剩余预算，用户响应后从断点继续计时（群聊轮次共用）。
 pub(crate) struct PausableClock {
     remaining: Duration,
     active_since: Option<Instant>,
@@ -798,5 +900,27 @@ mod tests {
             left > Duration::from_millis(30),
             "expected preserved remaining budget, got {left:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn inactivity_clock_resets_on_kick_and_freezes_while_paused() {
+        let mut clock = InactivityClock::new(Duration::from_millis(80));
+        // 连续活跃事件总时长远超单次 80ms 阈值，但每次间隔 < 80ms，不应归零超时
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            assert!(!clock.time_left().unwrap().is_zero());
+            clock.kick();
+        }
+        // 挂起审批期间超长等待不超时，恢复后重获完整窗口
+        clock.set_paused(true);
+        assert!(clock.time_left().is_none());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(clock.time_left().is_none());
+        clock.set_paused(false);
+        assert!(clock.time_left().unwrap() > Duration::from_millis(40));
+
+        // 真正静默超过 80ms 后归零触发超时
+        tokio::time::sleep(Duration::from_millis(95)).await;
+        assert!(clock.time_left().unwrap().is_zero());
     }
 }

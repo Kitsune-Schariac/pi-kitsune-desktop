@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// 内部订阅者有界文本缓冲上限（字节）：足够覆盖 16KB 裁剪与检查器摘要，杜绝 OOM。
 const MAX_ACC_BYTES: usize = 256 * 1024;
@@ -51,7 +51,22 @@ impl TextAccumulator {
 struct SubscriberSlot {
     id: u64,
     critical_tx: mpsc::UnboundedSender<UnifiedEvent>,
+    activity_tx: watch::Sender<u64>,
     text_acc: Arc<Mutex<TextAccumulator>>,
+}
+
+/// 判断事件是否属于活跃推进事件（用于无活动超时时钟 `InactivityClock::kick`）。
+fn is_activity_event(ev: &UnifiedEvent) -> bool {
+    matches!(
+        ev,
+        UnifiedEvent::TextDelta { .. }
+            | UnifiedEvent::ThinkingDelta { .. }
+            | UnifiedEvent::ToolCallDelta { .. }
+            | UnifiedEvent::ToolStart { .. }
+            | UnifiedEvent::ToolUpdate { .. }
+            | UnifiedEvent::ToolEnd { .. }
+            | UnifiedEvent::AssistantEnd { .. }
+    )
 }
 
 /// 判断事件是否属于关键控制帧（必须可靠无损送达内部调用器）。
@@ -85,7 +100,6 @@ impl AgentEventHub {
         }
     }
 
-    #[cfg(test)]
     pub fn new_headless() -> Self {
         Self {
             app: None,
@@ -102,14 +116,21 @@ impl AgentEventHub {
     }
 
     pub fn publish(&self, session_id: &str, event: UnifiedEvent) {
-        if matches!(event, UnifiedEvent::TurnStart) {
-            crate::bridge::tools::global_turn_budget().on_turn_start(session_id);
+        if matches!(
+            event,
+            UnifiedEvent::TurnStart | UnifiedEvent::AssistantStart { .. }
+        ) {
+            if matches!(event, UnifiedEvent::TurnStart) {
+                crate::bridge::tools::global_turn_budget().on_turn_start(session_id);
+            }
+            crate::runtime::wakeup::global_wakeup_coordinator().on_session_turn_active(session_id);
         }
         if matches!(
             event,
             UnifiedEvent::TurnSettled | UnifiedEvent::ProcessExit { .. }
         ) {
             crate::runtime::write_lease::global_write_leases().release_for_session(session_id);
+            crate::runtime::wakeup::global_wakeup_coordinator().on_session_turn_settled(session_id);
         }
         if let Some(ref app) = self.app {
             let _ = app.emit(
@@ -126,11 +147,15 @@ impl AgentEventHub {
         if let Ok(guard) = self.subscribers.read() {
             if let Some(list) = guard.get(session_id) {
                 let critical = is_critical_event(&event);
+                let active = is_activity_event(&event);
                 for slot in list {
                     if let UnifiedEvent::TextDelta { ref delta } = event {
                         if let Ok(mut acc) = slot.text_acc.lock() {
                             acc.push_str(delta);
                         }
+                    }
+                    if active {
+                        slot.activity_tx.send_modify(|n| *n = n.wrapping_add(1));
                     }
                     if critical && slot.critical_tx.send(event.clone()).is_err() {
                         has_dead = true;
@@ -155,6 +180,7 @@ impl AgentEventHub {
         let session_id = session_id.into();
         let sub_id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
+        let (activity_tx, activity_rx) = watch::channel(0u64);
         let text_acc = Arc::new(Mutex::new(TextAccumulator::default()));
 
         if let Ok(mut guard) = self.subscribers.write() {
@@ -164,6 +190,7 @@ impl AgentEventHub {
                 .push(SubscriberSlot {
                     id: sub_id,
                     critical_tx: tx,
+                    activity_tx,
                     text_acc: Arc::clone(&text_acc),
                 });
         }
@@ -173,6 +200,7 @@ impl AgentEventHub {
             session_id,
             sub_id,
             critical_rx: rx,
+            activity_rx,
             text_acc,
         }
     }
@@ -227,6 +255,7 @@ pub struct EventSubscription {
     session_id: String,
     sub_id: u64,
     pub critical_rx: mpsc::UnboundedReceiver<UnifiedEvent>,
+    pub activity_rx: watch::Receiver<u64>,
     text_acc: Arc<Mutex<TextAccumulator>>,
 }
 
@@ -287,5 +316,31 @@ mod tests {
             assert!(hub.subscribers.read().unwrap().contains_key("s_drop"));
         }
         assert!(!hub.subscribers.read().unwrap().contains_key("s_drop"));
+    }
+
+    #[tokio::test]
+    async fn activity_rx_advances_on_streaming_deltas_and_tool_updates() {
+        let hub = Arc::new(AgentEventHub::new_headless());
+        let mut sub = hub.subscribe("s_act");
+        assert_eq!(*sub.activity_rx.borrow_and_update(), 0);
+
+        hub.publish(
+            "s_act",
+            UnifiedEvent::ThinkingDelta {
+                delta: "思考中".into(),
+            },
+        );
+        sub.activity_rx.changed().await.unwrap();
+        assert_eq!(*sub.activity_rx.borrow_and_update(), 1);
+
+        hub.publish(
+            "s_act",
+            UnifiedEvent::ToolUpdate {
+                tool_call_id: "t1".into(),
+                partial_result: serde_json::json!({ "ok": true }),
+            },
+        );
+        sub.activity_rx.changed().await.unwrap();
+        assert_eq!(*sub.activity_rx.borrow_and_update(), 2);
     }
 }
