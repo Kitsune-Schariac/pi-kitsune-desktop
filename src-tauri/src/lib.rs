@@ -909,10 +909,61 @@ async fn stop_all_subagents(
         .await)
 }
 
-/// 列出指定父会话下全部子代理记录快照。
+/// 列出指定父会话下全部子代理记录快照（传 `None` 时返回全部已持久化子代理）。
 #[tauri::command]
-fn list_subagents(session_id: String) -> Vec<runtime::subagent::SubagentRecord> {
-    runtime::subagent::global_subagent_manager().list_for_owner(&session_id)
+fn list_subagents(session_id: Option<String>) -> Vec<runtime::subagent::SubagentRecord> {
+    match session_id {
+        Some(sid) if !sid.trim().is_empty() => {
+            runtime::subagent::global_subagent_manager().list_for_owner(sid.trim())
+        }
+        _ => runtime::subagent::global_subagent_manager().list_all(),
+    }
+}
+
+/// 读取单个子代理持久化详情、事件尾流与完整 `output.md` 产物。
+#[tauri::command]
+fn read_subagent_detail(
+    subagent_id: String,
+    tail_events: Option<usize>,
+) -> Result<serde_json::Value, String> {
+    runtime::subagent::global_subagent_manager()
+        .read_detail(&subagent_id, tail_events.unwrap_or(50).clamp(1, 200))
+}
+
+/// 供右侧「代理」面板人工直连向指定子代理发送纠偏指令。
+#[tauri::command]
+async fn send_subagent_user_message(
+    app: tauri::AppHandle,
+    state: State<'_, SharedRuntime>,
+    subagent_id: String,
+    message: String,
+    interrupt: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let trimmed = message.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("发送内容不能为空".into());
+    }
+    runtime::subagent::global_subagent_manager()
+        .send_user_message(
+            &app,
+            state.inner(),
+            &subagent_id,
+            trimmed,
+            interrupt.unwrap_or(false),
+        )
+        .await
+}
+
+/// 供前端卡片/「代理」面板按 `subagentId` 停止单个异步子代理。
+#[tauri::command]
+async fn stop_subagent_cmd(
+    app: tauri::AppHandle,
+    state: State<'_, SharedRuntime>,
+    subagent_id: String,
+) -> Result<serde_json::Value, String> {
+    runtime::subagent::global_subagent_manager()
+        .stop_by_id(&app, state.inner(), &subagent_id)
+        .await
 }
 
 // --- 模型与思考级别控制 (带 sessionId) ---
@@ -1184,7 +1235,8 @@ pub fn run() {
             send_steer, send_follow_up,
             summon_agent, cancel_summon, list_runtime_budget, reclaim_idle_workers,
             set_parent_auto_wake, resume_parent_auto_wake, get_parent_wakeup_state,
-            stop_all_subagents, list_subagents,
+            stop_all_subagents, list_subagents, read_subagent_detail,
+            send_subagent_user_message, stop_subagent_cmd,
             runtime::write_lease::list_write_leases,
             set_session_bridge_enabled,
             bridge::config::read_bridge_config, bridge::config::write_bridge_config,

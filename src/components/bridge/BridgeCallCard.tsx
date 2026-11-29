@@ -11,12 +11,17 @@ import {
   ChevronRight,
   Clock,
   Eye,
+  FileText,
+  Hand,
+  Loader2,
   Lock,
   MessageSquarePlus,
+  PauseCircle,
   Pencil,
   Send,
   ShieldAlert,
   Square,
+  TimerOff,
   Wrench,
   X,
 } from "lucide-react";
@@ -77,8 +82,21 @@ export const BridgeCallCard = memo(function BridgeCallCard({
   const markAdopted = useBridgeStore((s) => s.markAdopted);
   const dismissCall = useBridgeStore((s) => s.dismissCall);
   const openWorkerInspector = useBridgeStore((s) => s.openWorkerInspector);
+  const openSubagentInspector = useBridgeStore((s) => s.openSubagentInspector);
+  const readSubagentDetail = useBridgeStore((s) => s.readSubagentDetail);
+  const subagentsById = useBridgeStore((s) => s.subagentsById);
   const allDelegatedPerms = useBridgeStore((s) => s.delegatedPermissions);
   const allDelegatedPrompts = useBridgeStore((s) => s.delegatedPrompts);
+  const [fullOutputText, setFullOutputText] = useState<string | null>(null);
+  const [loadingFullOutput, setLoadingFullOutput] = useState(false);
+
+  const matchedSubagent = useMemo(() => {
+    if (!call.workerSessionId) return null;
+    for (const r of Object.values(subagentsById)) {
+      if (r.workerSessionId === call.workerSessionId) return r;
+    }
+    return null;
+  }, [subagentsById, call.workerSessionId]);
 
   const pendingPerms = useMemo(
     () => allDelegatedPerms.filter((r) => r.origin?.callId === call.callId),
@@ -121,6 +139,19 @@ export const BridgeCallCard = memo(function BridgeCallCard({
     }
   };
 
+  const handleLoadFullOutput = async () => {
+    if (!matchedSubagent || loadingFullOutput) return;
+    setLoadingFullOutput(true);
+    try {
+      const detail = await readSubagentDetail(matchedSubagent.subagentId, 20);
+      setFullOutputText(detail.fullOutput || call.reply);
+    } catch (e) {
+      useSessionStore.getState().notify(`读取完整输出失败: ${String(e)}`, "error");
+    } finally {
+      setLoadingFullOutput(false);
+    }
+  };
+
   if (call.dismissed) {
     return null;
   }
@@ -145,6 +176,12 @@ export const BridgeCallCard = memo(function BridgeCallCard({
           )}
           {isRunning ? (
             <span className="live-dot" />
+          ) : matchedSubagent?.status === "waiting_approval" ? (
+            <ShieldAlert className="h-[14px] w-[14px] shrink-0 text-warn" />
+          ) : matchedSubagent?.status === "interrupted" ? (
+            <PauseCircle className="h-[14px] w-[14px] shrink-0 text-warn" />
+          ) : matchedSubagent?.status === "timed_out" ? (
+            <TimerOff className="h-[14px] w-[14px] shrink-0 text-err" />
           ) : call.status === "ok" ? (
             <CheckCircle2 className="h-[14px] w-[14px] shrink-0 text-ok" />
           ) : call.status === "cancelled" ? (
@@ -166,6 +203,18 @@ export const BridgeCallCard = memo(function BridgeCallCard({
                 ? `委派 ${targetLabel}`
                 : `咨询 ${targetLabel}`}
           </span>
+
+          {matchedSubagent?.role && (
+            <span className="shrink-0 rounded bg-well px-2 py-0.5 text-meta text-fg-3">
+              {matchedSubagent.role}
+            </span>
+          )}
+
+          {matchedSubagent && matchedSubagent.turnCount > 0 && (
+            <span className="shrink-0 rounded bg-fg/[0.05] px-1.5 py-0.5 font-mono text-meta text-fg-3">
+              第 {matchedSubagent.turnCount} 轮
+            </span>
+          )}
 
           {call.mode === "read_only" ? (
             <span
@@ -199,16 +248,28 @@ export const BridgeCallCard = memo(function BridgeCallCard({
             {formatBridgeDuration(elapsedMs)}
           </span>
 
-          {call.workerSessionId && (
+          {matchedSubagent ? (
             <button
               type="button"
-              onClick={() => openWorkerInspector(call.callId)}
+              onClick={() => openSubagentInspector(matchedSubagent.subagentId)}
               className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-meta text-fg-2 transition-colors duration-fast ease-out hover:bg-hover hover:text-fg"
-              title="在右侧检查器「代理」页签查看完整执行过程"
+              title="在右侧检查器打开子代理详情与人工干预输入框"
             >
-              <Eye className="h-3 w-3" />
-              过程
+              <Hand className="h-3 w-3" />
+              接管
             </button>
+          ) : (
+            call.workerSessionId && (
+              <button
+                type="button"
+                onClick={() => openWorkerInspector(call.callId)}
+                className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-meta text-fg-2 transition-colors duration-fast ease-out hover:bg-hover hover:text-fg"
+                title="在右侧检查器「代理」页签查看完整执行过程"
+              >
+                <Eye className="h-3 w-3" />
+                过程
+              </button>
+            )
           )}
 
           {isRunning && (
@@ -260,9 +321,26 @@ export const BridgeCallCard = memo(function BridgeCallCard({
                 </div>
               )}
             </div>
-          ) : call.reply ? (
-            <div className="max-h-96 overflow-y-auto pr-1 text-body text-fg">
-              <Markdown text={call.reply} />
+          ) : call.reply || fullOutputText ? (
+            <div className="space-y-2">
+              <div className="max-h-96 overflow-y-auto pr-1 text-body text-fg">
+                <Markdown text={fullOutputText ?? call.reply} />
+              </div>
+              {call.truncated && matchedSubagent && fullOutputText === null && (
+                <button
+                  type="button"
+                  disabled={loadingFullOutput}
+                  onClick={() => void handleLoadFullOutput()}
+                  className="inline-flex h-6 items-center gap-1.5 rounded-md border border-line bg-well px-2.5 text-meta text-fg-2 transition-colors duration-fast ease-out hover:bg-hover hover:text-fg disabled:opacity-50"
+                >
+                  {loadingFullOutput ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <FileText className="h-3 w-3" />
+                  )}
+                  展开完整磁盘产物
+                </button>
+              )}
             </div>
           ) : null}
 

@@ -93,6 +93,10 @@ pub struct InvokeOutput {
     pub reply: String,
     #[serde(skip_serializing)]
     pub full_reply: String,
+    #[serde(skip_serializing)]
+    pub remote_session_id: Option<String>,
+    #[serde(skip_serializing)]
+    pub native_session_path: Option<String>,
     pub truncated: bool,
     pub tool_summary: Vec<ToolCountSummary>,
     pub usage: Option<MessageUsage>,
@@ -225,9 +229,10 @@ pub async fn spawn_worker_slot(
         },
     );
 
+    let is_ephemeral = req.subagent_id.is_none() || is_readonly;
     let opts = SpawnOptions {
         access_mode: req.access_mode,
-        ephemeral: true,
+        ephemeral: is_ephemeral,
         confine_to_cwd: is_readonly,
         bridge_url,
         instance_token: Some(instance_token.clone()),
@@ -439,6 +444,8 @@ pub async fn invoke_agent(
             status: "error".into(),
             reply: String::new(),
             full_reply: String::new(),
+            remote_session_id: None,
+            native_session_path: None,
             truncated: false,
             tool_summary: Vec::new(),
             usage: None,
@@ -455,6 +462,8 @@ pub async fn invoke_agent(
     let mut last_error: Option<String> = None;
     let mut status = "ok".to_string();
     let mut needs_destroy = false;
+    let mut observed_remote_id: Option<String> = None;
+    let mut observed_session_path: Option<String> = None;
 
     let mut pending_rx = global_delegated_hub().subscribe_pending_count(&worker_sid);
     let mut clock = InactivityClock::new(Duration::from_secs(req.timeout_sec.clamp(5, 3600)));
@@ -620,6 +629,28 @@ pub async fn invoke_agent(
                             );
                         }
                     }
+                    UnifiedEvent::SessionMeta {
+                        session_path,
+                        remote_session_id,
+                        ..
+                    } => {
+                        if session_path.is_some() {
+                            observed_session_path = session_path;
+                        }
+                        if remote_session_id.is_some() {
+                            observed_remote_id = remote_session_id;
+                        }
+                        if observed_remote_id.is_some() || observed_session_path.is_some() {
+                            global_registry().register(
+                                worker_sid.clone(),
+                                req.target_kind,
+                                observed_remote_id.clone(),
+                                observed_session_path.clone(),
+                                OrchestratedKind::BridgeWorker,
+                                req.owner_session_id.clone(),
+                            );
+                        }
+                    }
                     UnifiedEvent::TurnSettled => {
                         if last_error.is_some() && sub.snapshot_text().0.trim().is_empty() {
                             status = "error".into();
@@ -672,6 +703,8 @@ pub async fn invoke_agent(
         status,
         reply,
         full_reply,
+        remote_session_id: observed_remote_id.or_else(|| slot.codex_thread_id.clone()),
+        native_session_path: observed_session_path,
         truncated: char_truncated || acc_truncated_bytes > 0,
         tool_summary,
         usage,

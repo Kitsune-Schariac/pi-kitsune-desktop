@@ -1,8 +1,8 @@
-//! 异步子代理线程状态机 (`SubagentManager`):
-//! - 维护跨 Agent 异步子代理实体 `SubagentRecord` 与生命周期状态转换；
+//! 异步子代理线程状态机 (`SubagentManager`) 与磁盘持久化：
+//! - 原子持久化至 `~/.pi-kitsune/subagents/<owner>/<subagent-id>/{meta.json,events.jsonl,output.md}`；
+//! - 应用重启或切换重开时自动加载历史记录，将遗留的 `Running`/`WaitingApproval` 幽灵态安全标为 `Interrupted`；
 //! - `spawn_subagent` 校验护栏与写租约后毫秒级返回 `subagentId`，实际执行走异步后台轮次；
-//! - 支持多轮续聊 (`send_message`)、运行中 `steer` 或 `interrupt: true` 中断重发、分页检查输出；
-//! - 子代理完成/失败/超时自动向 `ParentWakeupCoordinator` 投递回执，不靠 LLM 轮询。
+//! - 支持多轮续聊 (`send_message`)、人工直连纠偏 (`send_user_message`)、分页检查超长 `output.md` 与停止清理。
 
 use crate::backends::{AccessMode, AgentKind, MessageUsage};
 use crate::bridge::config::{agent_kind_key, load_bridge_config};
@@ -14,11 +14,61 @@ use crate::runtime::write_lease::{global_write_leases, LeaseHolder, WriteLeaseGu
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+
+const META_PREVIEW_CHARS: usize = 4000;
+
+pub(crate) fn default_subagents_root() -> Option<PathBuf> {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()?;
+    Some(PathBuf::from(home).join(".pi-kitsune").join("subagents"))
+}
+
+pub(crate) fn sanitize_segment(raw: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(96)
+        .collect();
+    if s.is_empty() {
+        "unknown".into()
+    } else {
+        s
+    }
+}
+
+pub(crate) fn write_atomic_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建持久化目录失败: {e}"))?;
+    }
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp = target.with_file_name(format!("{file_name}.tmp"));
+    fs::write(&tmp, bytes).map_err(|e| format!("写入临时文件失败: {e}"))?;
+    if target.exists() {
+        let _ = fs::remove_file(target);
+    }
+    fs::rename(&tmp, target).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("替换持久化文件失败: {e}")
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,6 +105,7 @@ pub enum SubagentStatus {
     Failed,
     Cancelled,
     TimedOut,
+    Interrupted,
 }
 
 impl SubagentStatus {
@@ -71,6 +122,7 @@ impl SubagentStatus {
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
             Self::TimedOut => "timed_out",
+            Self::Interrupted => "interrupted",
         }
     }
 }
@@ -82,24 +134,64 @@ pub struct SubagentRecord {
     pub owner_session_id: String,
     pub caller_kind: AgentKind,
     pub target: AgentKind,
+    #[serde(default)]
     pub role: Option<String>,
     pub mode: SubagentMode,
     pub status: SubagentStatus,
     pub cwd: String,
+    #[serde(default)]
     pub worker_session_id: Option<String>,
+    #[serde(default)]
     pub remote_session_id: Option<String>,
+    #[serde(default)]
+    pub native_session_path: Option<String>,
+    #[serde(default)]
+    pub repo_root: Option<String>,
+    #[serde(default)]
+    pub base_commit: Option<String>,
+    #[serde(default)]
     pub branch: Option<String>,
+    #[serde(default)]
     pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub worktree_merged: bool,
+    #[serde(default)]
+    pub worktree_cleaned: bool,
+    #[serde(default)]
     pub output_path: Option<String>,
+    #[serde(default)]
     pub latest_output: String,
+    #[serde(default)]
     pub recent_tools: Vec<ToolCountSummary>,
+    #[serde(default)]
     pub total_usage: Option<MessageUsage>,
+    #[serde(default)]
     pub last_duration_ms: Option<u64>,
+    #[serde(default = "default_turn_one")]
     pub turn_count: u32,
+    #[serde(default)]
     pub last_error: Option<String>,
+    #[serde(default)]
     pub pending_approval: bool,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+}
+
+fn default_turn_one() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentEventItem {
+    pub ts: u64,
+    pub event_type: String,
+    pub status: SubagentStatus,
+    pub turn_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -129,6 +221,9 @@ struct SubagentEntry {
 
 pub struct SubagentManager {
     entries: Mutex<HashMap<String, SubagentEntry>>,
+    storage_root: Option<PathBuf>,
+    loaded_owners: Mutex<HashSet<String>>,
+    loaded_all: Mutex<bool>,
 }
 
 fn now_ms() -> u64 {
@@ -196,12 +291,216 @@ fn emit_bridge_failure(
 
 impl SubagentManager {
     pub fn new() -> Self {
+        Self::with_storage_root(default_subagents_root())
+    }
+
+    pub fn with_storage_root(storage_root: Option<PathBuf>) -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
+            storage_root,
+            loaded_owners: Mutex::new(HashSet::new()),
+            loaded_all: Mutex::new(false),
+        }
+    }
+
+    fn subagent_dir(&self, owner_session_id: &str, subagent_id: &str) -> Option<PathBuf> {
+        self.storage_root.as_ref().map(|root| {
+            root.join(sanitize_segment(owner_session_id))
+                .join(sanitize_segment(subagent_id))
+        })
+    }
+
+    fn meta_file_path(&self, owner_session_id: &str, subagent_id: &str) -> Option<PathBuf> {
+        self.subagent_dir(owner_session_id, subagent_id)
+            .map(|d| d.join("meta.json"))
+    }
+
+    fn output_file_path(&self, owner_session_id: &str, subagent_id: &str) -> Option<PathBuf> {
+        self.subagent_dir(owner_session_id, subagent_id)
+            .map(|d| d.join("output.md"))
+    }
+
+    fn events_file_path(&self, owner_session_id: &str, subagent_id: &str) -> Option<PathBuf> {
+        self.subagent_dir(owner_session_id, subagent_id)
+            .map(|d| d.join("events.jsonl"))
+    }
+
+    fn persist_meta(&self, record: &SubagentRecord) {
+        let Some(meta_path) = self.meta_file_path(&record.owner_session_id, &record.subagent_id)
+        else {
+            return;
+        };
+        let mut slim = record.clone();
+        if slim.latest_output.chars().count() > META_PREVIEW_CHARS {
+            slim.latest_output = slim.latest_output.chars().take(META_PREVIEW_CHARS).collect();
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&slim) {
+            if let Err(e) = write_atomic_file(&meta_path, json.as_bytes()) {
+                eprintln!("[subagent] 写入 meta.json 失败: {e}");
+            }
+        }
+    }
+
+    fn persist_output(&self, owner_session_id: &str, subagent_id: &str, text: &str) -> Option<String> {
+        let out_path = self.output_file_path(owner_session_id, subagent_id)?;
+        if let Err(e) = write_atomic_file(&out_path, text.as_bytes()) {
+            eprintln!("[subagent] 写入 output.md 失败: {e}");
+            return None;
+        }
+        Some(out_path.to_string_lossy().replace('\\', "/"))
+    }
+
+    fn append_event(
+        &self,
+        owner_session_id: &str,
+        subagent_id: &str,
+        event_type: &str,
+        status: SubagentStatus,
+        turn_count: u32,
+        message: Option<String>,
+        error: Option<String>,
+    ) {
+        let Some(events_path) = self.events_file_path(owner_session_id, subagent_id) else {
+            return;
+        };
+        if let Some(parent) = events_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let item = SubagentEventItem {
+            ts: now_ms(),
+            event_type: event_type.to_string(),
+            status,
+            turn_count,
+            message,
+            error,
+        };
+        let Ok(line) = serde_json::to_string(&item) else {
+            return;
+        };
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&events_path)
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+
+    fn load_owner_dir(&self, owner_dir: &Path) {
+        let Ok(rd) = fs::read_dir(owner_dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let sub_dir = entry.path();
+            if !sub_dir.is_dir() {
+                continue;
+            }
+            let meta_path = sub_dir.join("meta.json");
+            if !meta_path.is_file() {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&meta_path) else {
+                continue;
+            };
+            let Ok(mut rec) = serde_json::from_str::<SubagentRecord>(&text) else {
+                continue;
+            };
+
+            let out_path = sub_dir.join("output.md");
+            if out_path.is_file() {
+                rec.output_path = Some(out_path.to_string_lossy().replace('\\', "/"));
+                if let Ok(full_md) = fs::read_to_string(&out_path) {
+                    rec.latest_output = full_md;
+                }
+            }
+
+            let mut was_ghost = false;
+            {
+                let Ok(mut g) = self.entries.lock() else {
+                    continue;
+                };
+                if g.contains_key(&rec.subagent_id) {
+                    continue;
+                }
+                // 防幽灵状态：磁盘遗留的 Running / WaitingApproval 进程在重启后已不存在，自动修正为 Interrupted
+                if rec.status.is_active() {
+                    rec.status = SubagentStatus::Interrupted;
+                    rec.pending_approval = false;
+                    rec.last_error = Some("应用重启或后台进程已中断，可发送消息继续执行".into());
+                    rec.updated_at_ms = now_ms();
+                    was_ghost = true;
+                }
+                g.insert(
+                    rec.subagent_id.clone(),
+                    SubagentEntry {
+                        record: rec.clone(),
+                        active_cancel: None,
+                        active_turn_id: rec.turn_count as u64,
+                        superseded_turns: HashSet::new(),
+                        in_flight_done: None,
+                    },
+                );
+            }
+            if was_ghost {
+                self.persist_meta(&rec);
+                self.append_event(
+                    &rec.owner_session_id,
+                    &rec.subagent_id,
+                    "interrupted",
+                    rec.status,
+                    rec.turn_count,
+                    Some("重启恢复检测为已中断".into()),
+                    rec.last_error.clone(),
+                );
+            }
+        }
+    }
+
+    pub fn ensure_owner_loaded(&self, owner_session_id: &str) {
+        let Some(ref root) = self.storage_root else {
+            return;
+        };
+        {
+            let Ok(mut loaded) = self.loaded_owners.lock() else {
+                return;
+            };
+            if loaded.contains(owner_session_id) {
+                return;
+            }
+            loaded.insert(owner_session_id.to_string());
+        }
+        let owner_dir = root.join(sanitize_segment(owner_session_id));
+        if owner_dir.is_dir() {
+            self.load_owner_dir(&owner_dir);
+        }
+    }
+
+    pub fn ensure_all_loaded(&self) {
+        let Some(ref root) = self.storage_root else {
+            return;
+        };
+        {
+            let Ok(mut done) = self.loaded_all.lock() else {
+                return;
+            };
+            if *done {
+                return;
+            }
+            *done = true;
+        }
+        let Ok(rd) = fs::read_dir(root) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                self.load_owner_dir(&p);
+            }
         }
     }
 
     pub fn count_active_for_owner(&self, owner_session_id: &str) -> usize {
+        self.ensure_owner_loaded(owner_session_id);
         let Ok(g) = self.entries.lock() else {
             return 0;
         };
@@ -211,6 +510,7 @@ impl SubagentManager {
     }
 
     pub fn list_for_owner(&self, owner_session_id: &str) -> Vec<SubagentRecord> {
+        self.ensure_owner_loaded(owner_session_id);
         let Ok(g) = self.entries.lock() else {
             return Vec::new();
         };
@@ -219,7 +519,17 @@ impl SubagentManager {
             .filter(|e| e.record.owner_session_id == owner_session_id)
             .map(|e| e.record.clone())
             .collect();
-        out.sort_by_key(|r| r.created_at_ms);
+        out.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+        out
+    }
+
+    pub fn list_all(&self) -> Vec<SubagentRecord> {
+        self.ensure_all_loaded();
+        let Ok(g) = self.entries.lock() else {
+            return Vec::new();
+        };
+        let mut out: Vec<SubagentRecord> = g.values().map(|e| e.record.clone()).collect();
+        out.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
         out
     }
 
@@ -268,6 +578,9 @@ impl SubagentManager {
         let cancel_token = CancellationToken::new();
         let done_notify = Arc::new(Notify::new());
         let turn_id = 1u64;
+        let output_path = self
+            .output_file_path(&params.owner_session_id, &subagent_id)
+            .map(|p| p.to_string_lossy().replace('\\', "/"));
 
         let record = SubagentRecord {
             subagent_id: subagent_id.clone(),
@@ -280,9 +593,14 @@ impl SubagentManager {
             cwd: params.cwd.clone(),
             worker_session_id: None,
             remote_session_id: None,
+            native_session_path: None,
+            repo_root: None,
+            base_commit: None,
             branch: None,
             worktree_path: None,
-            output_path: None,
+            worktree_merged: false,
+            worktree_cleaned: false,
+            output_path,
             latest_output: String::new(),
             recent_tools: Vec::new(),
             total_usage: None,
@@ -311,6 +629,17 @@ impl SubagentManager {
             );
         }
 
+        self.persist_meta(&record);
+        let prompt_preview: String = params.prompt.trim().chars().take(180).collect();
+        self.append_event(
+            &record.owner_session_id,
+            &record.subagent_id,
+            "created",
+            record.status,
+            record.turn_count,
+            Some(prompt_preview),
+            None,
+        );
         emit_subagent_event(app, "created", &record);
 
         let app_c = app.clone();
@@ -356,7 +685,6 @@ impl SubagentManager {
         }))
     }
 
-    /// 向已有子代理发送后续消息（支持空闲/终态续聊、Pi/Codex 运行中 steer、或 `interrupt: true` 中断重发）。
     #[allow(clippy::too_many_arguments)]
     pub async fn send_message(
         self: &'static Arc<Self>,
@@ -369,8 +697,62 @@ impl SubagentManager {
         tool_call_id: Option<String>,
         inactivity_timeout_sec: Option<u64>,
     ) -> Result<Value, (u16, String)> {
+        self.send_message_inner(
+            app,
+            pool,
+            Some(owner_session_id),
+            subagent_id,
+            message,
+            interrupt,
+            false,
+            tool_call_id,
+            inactivity_timeout_sec,
+        )
+        .await
+    }
+
+    /// 供「代理」舰队面板直接向任意持久子代理发送人工直连纠偏消息。
+    pub async fn send_user_message(
+        self: &'static Arc<Self>,
+        app: &AppHandle,
+        pool: &Arc<RuntimePool>,
+        subagent_id: &str,
+        message: String,
+        interrupt: bool,
+    ) -> Result<Value, String> {
+        self.send_message_inner(
+            app,
+            pool,
+            None,
+            subagent_id,
+            message,
+            interrupt,
+            true,
+            None,
+            None,
+        )
+        .await
+        .map_err(|(_, e)| e)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_message_inner(
+        self: &'static Arc<Self>,
+        app: &AppHandle,
+        pool: &Arc<RuntimePool>,
+        expected_owner: Option<&str>,
+        subagent_id: &str,
+        message: String,
+        interrupt: bool,
+        from_human: bool,
+        tool_call_id: Option<String>,
+        inactivity_timeout_sec: Option<u64>,
+    ) -> Result<Value, (u16, String)> {
+        self.ensure_all_loaded();
+
         enum Action {
             Steer {
+                owner_session_id: String,
                 worker_sid: String,
                 turn_count: u32,
                 target: AgentKind,
@@ -390,8 +772,10 @@ impl SubagentManager {
             let Some(entry) = g.get_mut(subagent_id) else {
                 return Err((404, format!("子代理 {subagent_id} 不存在")));
             };
-            if entry.record.owner_session_id != owner_session_id {
-                return Err((403, "无权操作其他会话派生的子代理".into()));
+            if let Some(owner) = expected_owner {
+                if entry.record.owner_session_id != owner {
+                    return Err((403, "无权操作其他会话派生的子代理".into()));
+                }
             }
             if entry.record.status.is_active() {
                 if interrupt {
@@ -405,6 +789,7 @@ impl SubagentManager {
                 {
                     if let Some(ref wsid) = entry.record.worker_session_id {
                         Action::Steer {
+                            owner_session_id: entry.record.owner_session_id.clone(),
                             worker_sid: wsid.clone(),
                             turn_count: entry.record.turn_count,
                             target: entry.record.target,
@@ -428,6 +813,7 @@ impl SubagentManager {
 
         match action {
             Action::Steer {
+                owner_session_id,
                 worker_sid,
                 turn_count,
                 target,
@@ -435,10 +821,20 @@ impl SubagentManager {
                 let Some(slot) = pool.get_slot(&worker_sid) else {
                     return Err((409, "子代理槽位暂不可用，请稍后重试或传 interrupt: true".into()));
                 };
+                let preview: String = message.trim().chars().take(160).collect();
                 let mut rt = slot.runtime.lock().await;
                 rt.steer(message, None)
                     .await
                     .map_err(|e| (500, format!("向运行中子代理插话失败: {e}")))?;
+                self.append_event(
+                    &owner_session_id,
+                    subagent_id,
+                    if from_human { "human_steer" } else { "agent_steer" },
+                    SubagentStatus::Running,
+                    turn_count,
+                    Some(preview),
+                    None,
+                );
                 return Ok(json!({
                     "subagentId": subagent_id,
                     "target": agent_kind_key(target),
@@ -456,19 +852,11 @@ impl SubagentManager {
             Action::StartNextTurn => {}
         }
 
-        // 启动下一轮之前先准备必要参数并在同步锁内登记新一轮状态
         let cfg = load_bridge_config();
         let ts = now_ms();
         let call_id = format!("bc_{}_{}", ts, &generate_instance_token()[..8]);
 
-        let (
-            caller_kind,
-            target_kind,
-            mode,
-            cwd,
-            prev_output,
-            prev_turn_count,
-        ) = {
+        let (owner_session_id, caller_kind, target_kind, mode, cwd, prev_output, prev_turn_count) = {
             let g = self
                 .entries
                 .lock()
@@ -477,12 +865,10 @@ impl SubagentManager {
                 return Err((404, format!("子代理 {subagent_id} 不存在")));
             };
             if entry.record.status.is_active() {
-                return Err((
-                    409,
-                    "上一轮中断尚未归位，请稍后重试发送消息。".into(),
-                ));
+                return Err((409, "上一轮中断尚未归位，请稍后重试发送消息。".into()));
             }
             (
+                entry.record.owner_session_id.clone(),
                 entry.record.caller_kind,
                 entry.record.target,
                 entry.record.mode,
@@ -492,9 +878,9 @@ impl SubagentManager {
             )
         };
 
-        let lease_guard = if mode == SubagentMode::SharedWrite {
+        let lease_guard = if mode != SubagentMode::ReadOnly {
             let holder = LeaseHolder::BridgeExecute {
-                owner_session_id: owner_session_id.to_string(),
+                owner_session_id: owner_session_id.clone(),
                 call_id: call_id.clone(),
                 target_session_id: subagent_id.to_string(),
                 label: format!(
@@ -504,8 +890,16 @@ impl SubagentManager {
                     subagent_id
                 ),
             };
-            match global_write_leases().acquire_or_transfer_from_parent(&cwd, owner_session_id, holder)
-            {
+            let res = if mode == SubagentMode::Worktree {
+                global_write_leases().try_acquire(&cwd, holder)
+            } else {
+                global_write_leases().acquire_or_transfer_from_parent(
+                    &cwd,
+                    &owner_session_id,
+                    holder,
+                )
+            };
+            match res {
                 Ok(g) => Some(g),
                 Err(e) => return Err((409, e)),
             }
@@ -545,11 +939,31 @@ impl SubagentManager {
             )
         };
 
+        self.persist_meta(&updated_record);
+        let msg_preview: String = message.trim().chars().take(180).collect();
+        self.append_event(
+            &owner_session_id,
+            subagent_id,
+            if from_human { "user_message" } else { "follow_up" },
+            updated_record.status,
+            updated_record.turn_count,
+            Some(msg_preview),
+            None,
+        );
         emit_subagent_event(app, "updated", &updated_record);
 
-        // 若原进程已被空闲回收或因超时/中断销毁，自动注入上一轮摘要前缀平滑续接上下文
-        let effective_prompt = if !has_live_slot && !prev_output.trim().is_empty() {
-            let preview: String = prev_output.trim().chars().take(2400).collect();
+        let disk_prev = if prev_output.trim().is_empty() {
+            updated_record
+                .output_path
+                .as_deref()
+                .and_then(|p| fs::read_to_string(p).ok())
+                .unwrap_or_default()
+        } else {
+            prev_output
+        };
+
+        let effective_prompt = if !has_live_slot && !disk_prev.trim().is_empty() {
+            let preview: String = disk_prev.trim().chars().take(2400).collect();
             format!(
                 "[Kitsune Subagent Context Resume — 第 {prev_turn_count} 轮已完成，以下为上一轮输出摘要]\n{preview}\n\n[本轮最新指令]\n{message}"
             )
@@ -565,7 +979,7 @@ impl SubagentManager {
         let app_c = app.clone();
         let pool_c = Arc::clone(pool);
         let sa_id_c = subagent_id.to_string();
-        let owner_c = owner_session_id.to_string();
+        let owner_c = owner_session_id.clone();
         tokio::spawn(async move {
             self.run_background_turn(
                 app_c,
@@ -597,7 +1011,18 @@ impl SubagentManager {
         }))
     }
 
-    /// 检查单个子代理状态并按行分页读取输出（突破 16K 截断）。
+    fn read_full_output_for_record(&self, rec: &SubagentRecord) -> String {
+        if let Some(ref p) = rec.output_path {
+            if let Ok(text) = fs::read_to_string(p) {
+                if !text.is_empty() || rec.latest_output.is_empty() {
+                    return text;
+                }
+            }
+        }
+        rec.latest_output.clone()
+    }
+
+    /// 检查单个子代理状态并按行分页读取输出（优先从完整 `output.md` 分页，突破 16K 截断）。
     pub fn inspect_subagent(
         &self,
         owner_session_id: &str,
@@ -605,22 +1030,27 @@ impl SubagentManager {
         offset_lines: Option<usize>,
         tail_lines: Option<usize>,
     ) -> Result<Value, (u16, String)> {
-        let g = self
-            .entries
-            .lock()
-            .map_err(|_| (500, "子代理管理器锁异常".to_string()))?;
-        let Some(entry) = g.get(subagent_id) else {
-            return Err((404, format!("子代理 {subagent_id} 不存在")));
+        self.ensure_owner_loaded(owner_session_id);
+        let rec = {
+            let g = self
+                .entries
+                .lock()
+                .map_err(|_| (500, "子代理管理器锁异常".to_string()))?;
+            let Some(entry) = g.get(subagent_id) else {
+                return Err((404, format!("子代理 {subagent_id} 不存在")));
+            };
+            if entry.record.owner_session_id != owner_session_id {
+                return Err((403, "无权查看其他会话派生的子代理".into()));
+            }
+            entry.record.clone()
         };
-        if entry.record.owner_session_id != owner_session_id {
-            return Err((403, "无权查看其他会话派生的子代理".into()));
-        }
-        let rec = &entry.record;
+
+        let full_output = self.read_full_output_for_record(&rec);
         let window = tail_lines.unwrap_or(80).clamp(1, 400);
-        let lines: Vec<&str> = if rec.latest_output.is_empty() {
+        let lines: Vec<&str> = if full_output.is_empty() {
             Vec::new()
         } else {
-            rec.latest_output.lines().collect()
+            full_output.lines().collect()
         };
         let total_lines = lines.len();
         let (start_line, end_line, slice_text) = if total_lines == 0 {
@@ -658,6 +1088,56 @@ impl SubagentManager {
         }))
     }
 
+    /// 供右侧「代理」舰队视图下钻读取持久化详情、事件尾流与完整产物。
+    pub fn read_detail(&self, subagent_id: &str, tail_events: usize) -> Result<Value, String> {
+        self.ensure_all_loaded();
+        let rec = {
+            let g = self
+                .entries
+                .lock()
+                .map_err(|_| "子代理管理器锁异常".to_string())?;
+            g.get(subagent_id)
+                .map(|e| e.record.clone())
+                .ok_or_else(|| format!("子代理 {subagent_id} 不存在"))?
+        };
+        let full_output = self.read_full_output_for_record(&rec);
+        let events = self.read_events_tail(&rec.owner_session_id, &rec.subagent_id, tail_events);
+        Ok(json!({
+            "subagent": rec,
+            "events": events,
+            "fullOutput": full_output,
+        }))
+    }
+
+    fn read_events_tail(
+        &self,
+        owner_session_id: &str,
+        subagent_id: &str,
+        limit: usize,
+    ) -> Vec<SubagentEventItem> {
+        let Some(path) = self.events_file_path(owner_session_id, subagent_id) else {
+            return Vec::new();
+        };
+        let Ok(text) = fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        let mut list: Vec<SubagentEventItem> = text
+            .lines()
+            .filter_map(|line| {
+                let t = line.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    serde_json::from_str::<SubagentEventItem>(t).ok()
+                }
+            })
+            .collect();
+        if list.len() > limit {
+            list = list.split_off(list.len() - limit);
+        }
+        list
+    }
+
     /// 显式停止单个子代理并释放槽位资源（不向 `ParentInbox` 触发唤醒）。
     pub async fn stop_subagent(
         &self,
@@ -666,6 +1146,29 @@ impl SubagentManager {
         owner_session_id: &str,
         subagent_id: &str,
     ) -> Result<Value, (u16, String)> {
+        self.stop_subagent_inner(app, pool, Some(owner_session_id), subagent_id)
+            .await
+    }
+
+    pub async fn stop_by_id(
+        &self,
+        app: &AppHandle,
+        pool: &Arc<RuntimePool>,
+        subagent_id: &str,
+    ) -> Result<Value, String> {
+        self.stop_subagent_inner(app, pool, None, subagent_id)
+            .await
+            .map_err(|(_, e)| e)
+    }
+
+    async fn stop_subagent_inner(
+        &self,
+        app: &AppHandle,
+        pool: &Arc<RuntimePool>,
+        expected_owner: Option<&str>,
+        subagent_id: &str,
+    ) -> Result<Value, (u16, String)> {
+        self.ensure_all_loaded();
         let (cancel, worker_sid, updated_record) = {
             let mut g = self
                 .entries
@@ -674,8 +1177,10 @@ impl SubagentManager {
             let Some(entry) = g.get_mut(subagent_id) else {
                 return Err((404, format!("子代理 {subagent_id} 不存在")));
             };
-            if entry.record.owner_session_id != owner_session_id {
-                return Err((403, "无权停止其他会话派生的子代理".into()));
+            if let Some(owner) = expected_owner {
+                if entry.record.owner_session_id != owner {
+                    return Err((403, "无权停止其他会话派生的子代理".into()));
+                }
             }
             let turn = entry.active_turn_id;
             entry.superseded_turns.insert(turn);
@@ -684,7 +1189,7 @@ impl SubagentManager {
             if entry.record.status.is_active() {
                 entry.record.status = SubagentStatus::Cancelled;
                 entry.record.pending_approval = false;
-                entry.record.last_error = Some("已由主会话停止".into());
+                entry.record.last_error = Some("已由用户或主会话停止".into());
                 entry.record.updated_at_ms = now_ms();
             }
             (cancel, worker_sid, entry.record.clone())
@@ -699,6 +1204,16 @@ impl SubagentManager {
                 let _ = rt.stop().await;
             }
         }
+        self.persist_meta(&updated_record);
+        self.append_event(
+            &updated_record.owner_session_id,
+            &updated_record.subagent_id,
+            "stopped",
+            updated_record.status,
+            updated_record.turn_count,
+            Some("已手动停止".into()),
+            updated_record.last_error.clone(),
+        );
         emit_subagent_event(app, "stopped", &updated_record);
 
         Ok(json!({
@@ -715,6 +1230,7 @@ impl SubagentManager {
         pool: &Arc<RuntimePool>,
         owner_session_id: &str,
     ) -> u32 {
+        self.ensure_owner_loaded(owner_session_id);
         let targets: Vec<(Option<CancellationToken>, Option<String>, SubagentRecord)> = {
             let Ok(mut g) = self.entries.lock() else {
                 return 0;
@@ -755,6 +1271,16 @@ impl SubagentManager {
                     let _ = rt.stop().await;
                 }
             }
+            self.persist_meta(&rec);
+            self.append_event(
+                &rec.owner_session_id,
+                &rec.subagent_id,
+                "stopped",
+                rec.status,
+                rec.turn_count,
+                Some("全部停止子代理".into()),
+                rec.last_error.clone(),
+            );
             if let Some(a) = app {
                 emit_subagent_event(a, "stopped", &rec);
             }
@@ -834,6 +1360,7 @@ impl SubagentManager {
                 entry.record.updated_at_ms = now_ms();
                 entry.record.clone()
             };
+            mgr_ref.persist_meta(&updated);
             emit_subagent_event(&app_obs, "status_changed", &updated);
         });
 
@@ -918,6 +1445,16 @@ impl SubagentManager {
         done_notify.notify_waiters();
 
         if let Some(rec) = updated_record {
+            self.persist_meta(&rec);
+            self.append_event(
+                &rec.owner_session_id,
+                &rec.subagent_id,
+                "turn_finished",
+                rec.status,
+                rec.turn_count,
+                None,
+                rec.last_error.clone(),
+            );
             emit_subagent_event(&app, "turn_finished", &rec);
         }
         if let Some(receipt) = receipt_opt {
@@ -934,6 +1471,20 @@ impl SubagentManager {
         started_at: u64,
         res: Result<InvokeOutput, String>,
     ) -> (Option<SubagentRecord>, Option<ParentInboxEntry>) {
+        // 若有新 full_reply，在锁外先落盘 output.md（需 owner_session_id）
+        let owner_sid_opt = {
+            let Ok(g) = self.entries.lock() else {
+                return (None, None);
+            };
+            g.get(subagent_id).map(|e| e.record.owner_session_id.clone())
+        };
+        let persisted_output_path = match (&owner_sid_opt, &res) {
+            (Some(owner), Ok(out)) if !out.full_reply.is_empty() => {
+                self.persist_output(owner, subagent_id, &out.full_reply)
+            }
+            _ => None,
+        };
+
         let Ok(mut g) = self.entries.lock() else {
             return (None, None);
         };
@@ -962,6 +1513,15 @@ impl SubagentManager {
                 if !out.worker_session_id.is_empty() && !suppressed {
                     entry.record.worker_session_id = Some(out.worker_session_id.clone());
                 }
+                if out.remote_session_id.is_some() {
+                    entry.record.remote_session_id = out.remote_session_id.clone();
+                }
+                if out.native_session_path.is_some() {
+                    entry.record.native_session_path = out.native_session_path.clone();
+                }
+                if let Some(p) = persisted_output_path {
+                    entry.record.output_path = Some(p);
+                }
                 if !out.full_reply.is_empty() {
                     entry.record.latest_output = out.full_reply.clone();
                 }
@@ -989,6 +1549,8 @@ impl SubagentManager {
                         truncated: out.truncated,
                         output_chars: out.full_reply.chars().count(),
                         output_path: entry.record.output_path.clone(),
+                        branch: entry.record.branch.clone(),
+                        worktree_path: entry.record.worktree_path.clone(),
                         tool_summary: out.tool_summary,
                         error: out.error,
                         created_at_ms: finished_at,
@@ -1025,6 +1587,8 @@ impl SubagentManager {
                         truncated: false,
                         output_chars: 0,
                         output_path: entry.record.output_path.clone(),
+                        branch: entry.record.branch.clone(),
+                        worktree_path: entry.record.worktree_path.clone(),
                         tool_summary: Vec::new(),
                         error: Some(err),
                         created_at_ms: finished_at,
@@ -1048,34 +1612,46 @@ mod tests {
     use super::*;
 
     fn seed_record(mgr: &SubagentManager, id: &str, owner: &str, status: SubagentStatus, output: &str) {
+        let out_path = if !output.is_empty() {
+            mgr.persist_output(owner, id, output)
+        } else {
+            None
+        };
+        let rec = SubagentRecord {
+            subagent_id: id.to_string(),
+            owner_session_id: owner.to_string(),
+            caller_kind: AgentKind::Claude,
+            target: AgentKind::Codex,
+            role: Some("reviewer".into()),
+            mode: SubagentMode::ReadOnly,
+            status,
+            cwd: ".".into(),
+            worker_session_id: Some(format!("worker_{id}")),
+            remote_session_id: None,
+            native_session_path: None,
+            repo_root: None,
+            base_commit: None,
+            branch: None,
+            worktree_path: None,
+            worktree_merged: false,
+            worktree_cleaned: false,
+            output_path: out_path,
+            latest_output: output.to_string(),
+            recent_tools: Vec::new(),
+            total_usage: None,
+            last_duration_ms: Some(150),
+            turn_count: 1,
+            last_error: None,
+            pending_approval: false,
+            created_at_ms: 100,
+            updated_at_ms: 200,
+        };
+        mgr.persist_meta(&rec);
         let mut g = mgr.entries.lock().unwrap();
         g.insert(
             id.to_string(),
             SubagentEntry {
-                record: SubagentRecord {
-                    subagent_id: id.to_string(),
-                    owner_session_id: owner.to_string(),
-                    caller_kind: AgentKind::Claude,
-                    target: AgentKind::Codex,
-                    role: Some("reviewer".into()),
-                    mode: SubagentMode::ReadOnly,
-                    status,
-                    cwd: ".".into(),
-                    worker_session_id: Some(format!("worker_{id}")),
-                    remote_session_id: None,
-                    branch: None,
-                    worktree_path: None,
-                    output_path: None,
-                    latest_output: output.to_string(),
-                    recent_tools: Vec::new(),
-                    total_usage: None,
-                    last_duration_ms: Some(150),
-                    turn_count: 1,
-                    last_error: None,
-                    pending_approval: false,
-                    created_at_ms: 100,
-                    updated_at_ms: 200,
-                },
+                record: rec,
                 active_cancel: None,
                 active_turn_id: 1,
                 superseded_turns: HashSet::new(),
@@ -1086,15 +1662,13 @@ mod tests {
 
     #[test]
     fn inspect_enforces_owner_isolation_and_paginates_long_output() {
-        let mgr = SubagentManager::new();
+        let mgr = SubagentManager::with_storage_root(None);
         let lines: Vec<String> = (0..120).map(|i| format!("line-{i}")).collect();
         seed_record(&mgr, "sa_1", "owner_a", SubagentStatus::Completed, &lines.join("\n"));
 
-        // 跨会话越权查看被拒
         let err = mgr.inspect_subagent("owner_b", "sa_1", None, None).unwrap_err();
         assert_eq!(err.0, 403);
 
-        // 指定 offsetLines + tailLines 精确翻页
         let page = mgr
             .inspect_subagent("owner_a", "sa_1", Some(10), Some(5))
             .unwrap();
@@ -1106,7 +1680,6 @@ mod tests {
             "line-10\nline-11\nline-12\nline-13\nline-14"
         );
 
-        // 默认末尾窗口
         let tail = mgr.inspect_subagent("owner_a", "sa_1", None, Some(3)).unwrap();
         assert_eq!(tail["startLine"], 117);
         assert_eq!(tail["endLine"], 120);
@@ -1115,7 +1688,7 @@ mod tests {
 
     #[test]
     fn finalize_turn_result_creates_receipt_unless_superseded() {
-        let mgr = SubagentManager::new();
+        let mgr = SubagentManager::with_storage_root(None);
         seed_record(&mgr, "sa_ok", "owner_a", SubagentStatus::Running, "");
         let out = InvokeOutput {
             call_id: "bc_1".into(),
@@ -1125,6 +1698,8 @@ mod tests {
             status: "ok".into(),
             reply: "short".into(),
             full_reply: "full-untruncated-reply".into(),
+            remote_session_id: None,
+            native_session_path: None,
             truncated: false,
             tool_summary: vec![],
             usage: None,
@@ -1137,7 +1712,6 @@ mod tests {
         assert_eq!(rec.latest_output, "full-untruncated-reply");
         assert!(rcpt.is_some());
 
-        // 若该轮次被 stop/interrupt 取代，则不产生回执以免误唤醒父会话
         seed_record(&mgr, "sa_sup", "owner_a", SubagentStatus::Running, "");
         mgr.entries
             .lock()
@@ -1149,5 +1723,57 @@ mod tests {
         let (_, rcpt_sup) =
             mgr.finalize_turn_result("sa_sup", 1, None, 999, 499, Err("cancelled".into()));
         assert!(rcpt_sup.is_none());
+    }
+
+    #[test]
+    fn persists_long_output_and_converts_ghost_running_to_interrupted_on_reload() {
+        let dir = std::env::temp_dir().join(format!("kitsune-sa-persist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 超过 22,000 字符的长产物（突破 16K 限制）
+        let long_lines: Vec<String> = (0..600)
+            .map(|i| format!("row-{i:04}: {}", "x".repeat(32)))
+            .collect();
+        let long_output = long_lines.join("\n");
+        assert!(long_output.chars().count() > 22_000);
+
+        let mgr1 = SubagentManager::with_storage_root(Some(dir.clone()));
+        seed_record(&mgr1, "sa_long", "sess_r", SubagentStatus::Completed, &long_output);
+        mgr1.append_event(
+            "sess_r",
+            "sa_long",
+            "turn_finished",
+            SubagentStatus::Completed,
+            1,
+            None,
+            None,
+        );
+        // 模拟一条在崩溃/重启前还停留在 Running 的幽灵记录
+        seed_record(&mgr1, "sa_ghost", "sess_r", SubagentStatus::Running, "");
+
+        // 模拟应用重启：新建 SubagentManager 从同目录恢复
+        let mgr2 = SubagentManager::with_storage_root(Some(dir.clone()));
+        let restored = mgr2.list_for_owner("sess_r");
+        assert_eq!(restored.len(), 2);
+
+        let ghost = restored
+            .iter()
+            .find(|r| r.subagent_id == "sa_ghost")
+            .unwrap();
+        assert_eq!(ghost.status, SubagentStatus::Interrupted);
+
+        // 验证分页读取可完整取回 >22,000 字符产物的任意段落（含第 550 行以后）
+        let page = mgr2
+            .inspect_subagent("sess_r", "sa_long", Some(550), Some(10))
+            .unwrap();
+        assert_eq!(page["totalLines"], 600);
+        assert!(page["outputPath"].as_str().unwrap().ends_with("output.md"));
+        assert!(page["tailOutput"].as_str().unwrap().contains("row-0559:"));
+
+        let detail = mgr2.read_detail("sa_long", 20).unwrap();
+        assert!(detail["fullOutput"].as_str().unwrap().chars().count() > 22_000);
+        assert_eq!(detail["events"].as_array().unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

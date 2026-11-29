@@ -10,6 +10,8 @@ import type { AgentEventPayload } from "./lib/agent";
 import type {
   BridgeEvent,
   DelegatedInteractionEvent,
+  SubagentEventPayload,
+  WakeupStateSnapshot,
   WriteLeaseSnapshot,
 } from "./lib/bridge";
 import type { RoomEvent } from "./lib/room";
@@ -36,6 +38,15 @@ listen<{ sessionId: string }>("session_evicted", (e) => {
 // 跨 Agent 召唤 / 桥接事件 (顶层单次注册，防 StrictMode 重复订阅)
 listen<BridgeEvent>("bridge_event", (e) => {
   useBridgeStore.getState().handleEvent(e.payload);
+});
+
+// 异步子代理线程状态事件 & 父会话自动唤醒状态事件 (顶层单次注册)
+listen<SubagentEventPayload>("subagent_event", (e) => {
+  useBridgeStore.getState().handleSubagentEvent(e.payload);
+});
+
+listen<WakeupStateSnapshot>("wakeup_state_changed", (e) => {
+  useBridgeStore.getState().handleWakeupStateChanged(e.payload);
 });
 
 // 多 Agent 群聊元事件 (顶层单次注册；流式正文复用 agent_event 隐藏会话)

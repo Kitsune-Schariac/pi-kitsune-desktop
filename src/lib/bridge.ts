@@ -75,11 +75,85 @@ export interface BridgeConfig {
   maxCallsPerTurn: number;
   maxConcurrentTargets: number;
   defaultTimeoutSec: number;
-  defaultInactivityTimeoutSec?: number;
-  maxAutoWakeTurns?: number;
-  allowAgentWorktreeMerge?: boolean;
+  defaultInactivityTimeoutSec: number;
+  maxAutoWakeTurns: number;
+  allowAgentWorktreeMerge: boolean;
   claudeWorkerMaxBudgetUsd: number;
   partners: Record<string, BridgePartnerConfig>;
+}
+
+export type SubagentMode = "read_only" | "worktree" | "shared_write";
+
+export type SubagentStatus =
+  | "running"
+  | "idle"
+  | "waiting_approval"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "timed_out"
+  | "interrupted";
+
+export interface SubagentRecord {
+  subagentId: string;
+  ownerSessionId: string;
+  callerKind: AgentKind;
+  target: AgentKind;
+  role: string | null;
+  mode: SubagentMode;
+  status: SubagentStatus;
+  cwd: string;
+  workerSessionId: string | null;
+  remoteSessionId: string | null;
+  nativeSessionPath: string | null;
+  repoRoot: string | null;
+  baseCommit: string | null;
+  branch: string | null;
+  worktreePath: string | null;
+  worktreeMerged: boolean;
+  worktreeCleaned: boolean;
+  outputPath: string | null;
+  latestOutput: string;
+  recentTools: ToolCountSummary[];
+  totalUsage: MessageUsage | null;
+  lastDurationMs: number | null;
+  turnCount: number;
+  lastError: string | null;
+  pendingApproval: boolean;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface SubagentEventItem {
+  ts: number;
+  eventType: string;
+  status: SubagentStatus;
+  turnCount: number;
+  message?: string | null;
+  error?: string | null;
+}
+
+export interface SubagentDetail {
+  subagent: SubagentRecord;
+  events: SubagentEventItem[];
+  fullOutput: string;
+}
+
+export interface SubagentEventPayload {
+  type: "created" | "updated" | "status_changed" | "turn_finished" | "stopped";
+  subagent: SubagentRecord;
+}
+
+export interface WakeupStateSnapshot {
+  ownerSessionId: string;
+  autoWakeEnabled: boolean;
+  userDisabled: boolean;
+  pausedByAbort: boolean;
+  circuitBroken: boolean;
+  consecutiveAutoWakes: number;
+  maxAutoWakeTurns: number;
+  pendingInboxCount: number;
+  parentTurnBusy: boolean;
 }
 
 export interface BridgeHistoryRecord {

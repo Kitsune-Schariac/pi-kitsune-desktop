@@ -67,7 +67,8 @@ export function BridgePanel() {
     <div className="mx-auto max-w-[920px] space-y-6 px-8 py-8">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-body text-fg-3">
-          配置私聊自主桥接工具（kitsune_list_agents / kitsune_ask_agents），零修改用户全局 CLI 配置。
+          配置异步子代理编排与跨 Agent 协作（kitsune_list_agents / kitsune_spawn_agent /
+          kitsune_send_agent_message / kitsune_inspect_agent / kitsune_stop_agent），零修改用户全局 CLI 配置。
         </p>
         <div className="flex items-center gap-2">
           <Button onClick={() => void loadConfig().then((c) => c && setCfg(c))}>
@@ -143,7 +144,7 @@ export function BridgePanel() {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-3 border-t border-line pt-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="grid grid-cols-1 gap-3 border-t border-line pt-4 sm:grid-cols-2 lg:grid-cols-3">
               <div className="space-y-1">
                 <label className="text-label text-fg-3">每主轮次最大委派数</label>
                 <Input
@@ -185,6 +186,39 @@ export function BridgePanel() {
                     setCfg({
                       ...cfg,
                       defaultTimeoutSec: Math.max(30, Math.min(600, Number(e.target.value) || 180)),
+                    })
+                  }
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-label text-fg-3">子代理不活动超时（秒）</label>
+                <Input
+                  type="number"
+                  min={120}
+                  max={3600}
+                  value={cfg.defaultInactivityTimeoutSec}
+                  onChange={(e) =>
+                    setCfg({
+                      ...cfg,
+                      defaultInactivityTimeoutSec: Math.max(
+                        120,
+                        Math.min(3600, Number(e.target.value) || 600),
+                      ),
+                    })
+                  }
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-label text-fg-3">自动唤醒连环轮次上限</label>
+                <Input
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={cfg.maxAutoWakeTurns}
+                  onChange={(e) =>
+                    setCfg({
+                      ...cfg,
+                      maxAutoWakeTurns: Math.max(1, Math.min(50, Number(e.target.value) || 8)),
                     })
                   }
                 />

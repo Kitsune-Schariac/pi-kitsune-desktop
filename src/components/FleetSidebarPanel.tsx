@@ -8,16 +8,24 @@ import {
   Bot, Cpu, Clock, Coins, ListChecks, ChevronRight, ChevronLeft,
   X, RefreshCw, Loader2, AlertCircle, FileText, Database, MessageSquareText,
   ChevronDown, CheckCircle2, Wrench, Lock, ArrowRight, Square, Trash2,
+  PauseCircle, Pencil, Send, ShieldAlert, TimerOff,
 } from "lucide-react";
 import {
   useFleetStore, toArtifactEntry, toStreamEntry, parseSessionUuid,
   type FleetEntry, type FleetRunSummary, type FleetStepSummary,
 } from "../store/fleet";
 import { useSessionStore, mapHistoryEntries, type ChatEntry } from "../store/session";
-import { useBridgeStore } from "../store/bridge";
+import { EMPTY_SUBAGENT_IDS, useBridgeStore } from "../store/bridge";
 import { AGENT_META } from "../lib/agent";
-import type { BridgeCallRecord } from "../lib/bridge";
+import type {
+  BridgeCallRecord,
+  SubagentDetail,
+  SubagentMode,
+  SubagentRecord,
+  SubagentStatus,
+} from "../lib/bridge";
 import { AgentBadge } from "./AgentBadge";
+import { Markdown } from "./Markdown";
 import { useFleetStreamEntries } from "../hooks/useFleetStreamEntries";
 import { buildTimeline } from "../lib/timeline";
 import { TurnView } from "./timeline/TurnView";
@@ -28,7 +36,8 @@ type View =
   | { kind: "fleet" }
   | { kind: "run"; dir: string }
   | { kind: "subsession"; dir: string; sessionFile: string; title: string }
-  | { kind: "worker"; callId: string };
+  | { kind: "worker"; callId: string }
+  | { kind: "subagent"; subagentId: string };
 
 function fmtDuration(ms: number): string {
   if (!ms || ms < 0) return "0s";
@@ -58,16 +67,53 @@ function fmtTime(ms: number): string {
   return new Date(ms).toLocaleTimeString("zh-CN", { hour12: false });
 }
 
+function fmtSubagentMode(mode: SubagentMode): string {
+  switch (mode) {
+    case "worktree":
+      return "隔离 Worktree";
+    case "shared_write":
+      return "共享可写";
+    default:
+      return "只读";
+  }
+}
+
+function fmtSubagentStatus(status: SubagentStatus): string {
+  switch (status) {
+    case "running":
+      return "运行中";
+    case "idle":
+      return "空闲待命";
+    case "waiting_approval":
+      return "待审批";
+    case "completed":
+      return "已完成";
+    case "failed":
+      return "失败";
+    case "cancelled":
+      return "已停止";
+    case "timed_out":
+      return "不活动超时";
+    case "interrupted":
+      return "重启中断";
+    default:
+      return status;
+  }
+}
+
 // 状态灯: 运行中统一复用全局唯一动效 .live-dot; 失败 = err; 完成 = ok; 未知 = line-2
 function StatusDot({ state, active }: { state: string; active: boolean }) {
   if (active) {
     return <span className="live-dot" />;
   }
   const t = (state || "").toLowerCase();
-  if (["failed", "error", "aborted"].includes(t)) {
+  if (["failed", "error", "aborted", "timed_out"].includes(t)) {
     return <span className="inline-block h-2 w-2 shrink-0 rounded-full bg-err" />;
   }
-  if (["complete", "completed", "success", "succeeded", "done"].includes(t)) {
+  if (["waiting_approval", "interrupted"].includes(t)) {
+    return <span className="inline-block h-2 w-2 shrink-0 rounded-full bg-warn" />;
+  }
+  if (["complete", "completed", "success", "succeeded", "done", "idle", "ok"].includes(t)) {
     return <span className="inline-block h-2 w-2 shrink-0 rounded-full bg-ok" />;
   }
   return <span className="inline-block h-2 w-2 shrink-0 rounded-full bg-line-2" />;
@@ -106,6 +152,15 @@ export function FleetSidebarPanel({ onClose }: Props) {
   const orderByOwner = useBridgeStore((s) => s.orderByOwner);
   const selectedWorkerCallId = useBridgeStore((s) => s.selectedWorkerCallId);
   const clearWorkerInspector = useBridgeStore((s) => s.clearWorkerInspector);
+  const subagentsById = useBridgeStore((s) => s.subagentsById);
+  const ownerSubagentIds = useBridgeStore((s) =>
+    activeSessionId ? (s.subagentIdsByOwner[activeSessionId] ?? EMPTY_SUBAGENT_IDS) : EMPTY_SUBAGENT_IDS,
+  );
+  const selectedSubagentId = useBridgeStore((s) => s.selectedSubagentId);
+  const clearSubagentInspector = useBridgeStore((s) => s.clearSubagentInspector);
+  const loadSubagentsForSession = useBridgeStore((s) => s.loadSubagentsForSession);
+  const loadAllSubagents = useBridgeStore((s) => s.loadAllSubagents);
+  const stopSubagent = useBridgeStore((s) => s.stopSubagent);
   const cancelCall = useBridgeStore((s) => s.cancelCall);
   const budget = useBridgeStore((s) => s.budget);
   const reclaiming = useBridgeStore((s) => s.reclaiming);
@@ -130,6 +185,22 @@ export function FleetSidebarPanel({ onClose }: Props) {
     setView({ kind: "worker", callId: selectedWorkerCallId });
     clearWorkerInspector();
   }, [selectedWorkerCallId, clearWorkerInspector]);
+
+  // 消费来自 BridgeCallCard 「接管」按钮的异步子代理下钻请求
+  useEffect(() => {
+    if (!selectedSubagentId) return;
+    setView({ kind: "subagent", subagentId: selectedSubagentId });
+    clearSubagentInspector();
+  }, [selectedSubagentId, clearSubagentInspector]);
+
+  // 初次挂载与作用域/当前会话切换时加载磁盘持久化子代理记录
+  useEffect(() => {
+    if (scope === "current" && activeSessionId) {
+      void loadSubagentsForSession(activeSessionId);
+    } else {
+      void loadAllSubagents();
+    }
+  }, [scope, activeSessionId, loadSubagentsForSession, loadAllSubagents]);
 
   useEffect(() => {
     startPolling();
@@ -156,7 +227,7 @@ export function FleetSidebarPanel({ onClose }: Props) {
       if (e.key !== "Escape") return;
       if (view.kind === "subsession") {
         setView({ kind: "run", dir: view.dir });
-      } else if (view.kind === "run" || view.kind === "worker") {
+      } else if (view.kind === "run" || view.kind === "worker" || view.kind === "subagent") {
         setView({ kind: "fleet" });
       }
     };
@@ -178,8 +249,27 @@ export function FleetSidebarPanel({ onClose }: Props) {
     });
   }, [callsById, orderByOwner, scope, activeSessionId]);
 
+  const asyncSubagents = useMemo<SubagentRecord[]>(() => {
+    const list =
+      scope === "current" && activeSessionId
+        ? ownerSubagentIds
+            .map((id) => subagentsById[id])
+            .filter((r): r is SubagentRecord => Boolean(r))
+        : Object.values(subagentsById);
+    return [...list].sort((a, b) => {
+      const aActive = a.status === "running" || a.status === "waiting_approval";
+      const bActive = b.status === "running" || b.status === "waiting_approval";
+      if (aActive && !bActive) return -1;
+      if (bActive && !aActive) return 1;
+      return b.updatedAtMs - a.updatedAtMs;
+    });
+  }, [subagentsById, ownerSubagentIds, scope, activeSessionId]);
+
   const activeWorkerCall =
     view.kind === "worker" ? callsById[view.callId] ?? null : null;
+
+  const activeSubagent =
+    view.kind === "subagent" ? subagentsById[view.subagentId] ?? null : null;
 
   const runSummary = useMemo<FleetRunSummary | null>(
     () => (view.kind === "run" ? runs.find((r) => r.dir === view.dir) ?? null : null),
@@ -252,6 +342,11 @@ export function FleetSidebarPanel({ onClose }: Props) {
                 onClick={() => {
                   void refresh();
                   void refreshBudget();
+                  if (effectiveScope === "current" && activeSessionId) {
+                    void loadSubagentsForSession(activeSessionId);
+                  } else {
+                    void loadAllSubagents();
+                  }
                 }}
                 disabled={loading}
                 className="grid h-7 w-7 place-items-center rounded-md text-fg-3 transition-colors duration-fast ease-out hover:bg-hover hover:text-fg disabled:opacity-40"
@@ -317,6 +412,64 @@ export function FleetSidebarPanel({ onClose }: Props) {
                   {fmtCost(totals.cost)}
                 </span>
               )}
+            </div>
+          )}
+        </div>
+      ) : view.kind === "subagent" ? (
+        <div className="shrink-0 border-b border-line">
+          <div className="flex items-center gap-2 px-3 py-2">
+            <button
+              type="button"
+              onClick={() => setView({ kind: "fleet" })}
+              className="flex items-center rounded-md p-1 text-fg-2 transition-colors duration-fast ease-out hover:bg-hover hover:text-fg"
+              title="返回代理列表 (Esc)"
+            >
+              <ChevronLeft className="h-4 w-4" />
+            </button>
+            {activeSubagent ? (
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <StatusDot
+                  state={activeSubagent.status}
+                  active={activeSubagent.status === "running"}
+                />
+                <AgentBadge kind={activeSubagent.target} size="sm" />
+                <span className="truncate text-label font-medium text-fg">
+                  {activeSubagent.role || AGENT_META[activeSubagent.target]?.label || activeSubagent.target}
+                </span>
+                {(activeSubagent.status === "running" ||
+                  activeSubagent.status === "waiting_approval") && (
+                  <button
+                    type="button"
+                    onClick={() => void stopSubagent(activeSubagent.subagentId)}
+                    className="ml-auto inline-flex h-6 items-center gap-1 rounded bg-[color-mix(in_srgb,var(--err)_12%,transparent)] px-2 text-meta text-err hover:bg-[color-mix(in_srgb,var(--err)_20%,transparent)]"
+                    title="停止并销毁该子代理运行实例"
+                  >
+                    <Square className="h-[10px] w-[10px] fill-current" />
+                    停止
+                  </button>
+                )}
+              </div>
+            ) : (
+              <span className="text-meta text-fg-3">子代理不存在</span>
+            )}
+          </div>
+          {activeSubagent && (
+            <div className="flex flex-wrap items-center gap-2 bg-well px-3 py-1.5 text-meta text-fg-3">
+              <span className="inline-flex items-center gap-1">
+                {activeSubagent.mode === "read_only" ? (
+                  <Lock className="h-3 w-3 shrink-0" />
+                ) : (
+                  <Pencil className="h-3 w-3 shrink-0 text-warn" />
+                )}
+                {fmtSubagentMode(activeSubagent.mode)}
+              </span>
+              <span>· {fmtSubagentStatus(activeSubagent.status)}</span>
+              {activeSubagent.turnCount > 0 && (
+                <span className="font-mono">· 第 {activeSubagent.turnCount} 轮</span>
+              )}
+              <span className="ml-auto font-mono text-fg-4">
+                {activeSubagent.subagentId.slice(0, 8)}
+              </span>
             </div>
           )}
         </div>
@@ -422,36 +575,42 @@ export function FleetSidebarPanel({ onClose }: Props) {
         </div>
       )}
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        {view.kind === "fleet" ? (
-          <FleetList
-            entries={merged.entries}
-            otherActive={merged.otherActive}
-            bridgeCalls={bridgeCalls}
-            scope={effectiveScope}
-            lastError={lastError}
-            now={now}
-            onOpenRun={(dir) => setView({ kind: "run", dir })}
-            onOpenWorker={(callId) => setView({ kind: "worker", callId })}
-          />
-        ) : view.kind === "worker" ? (
-          <WorkerLiveView call={activeWorkerCall} />
-        ) : view.kind === "run" ? (
-          <RunDetail
-            summary={runSummary}
-            detail={detail}
-            detailLoading={detailLoading}
-            detailError={detailError}
-            detailMatches={detailDir === view.dir}
-            now={now}
-            onOpenSubsession={(sessionFile, title) =>
-              setView({ kind: "subsession", dir: view.dir, sessionFile, title })
-            }
-          />
-        ) : (
-          <SubSessionView sessionFile={view.sessionFile} />
-        )}
-      </div>
+      {view.kind === "subagent" ? (
+        <SubagentDetailView subagentId={view.subagentId} subagent={activeSubagent} />
+      ) : (
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          {view.kind === "fleet" ? (
+            <FleetList
+              entries={merged.entries}
+              otherActive={merged.otherActive}
+              bridgeCalls={bridgeCalls}
+              asyncSubagents={asyncSubagents}
+              scope={effectiveScope}
+              lastError={lastError}
+              now={now}
+              onOpenRun={(dir) => setView({ kind: "run", dir })}
+              onOpenWorker={(callId) => setView({ kind: "worker", callId })}
+              onOpenSubagent={(subagentId) => setView({ kind: "subagent", subagentId })}
+            />
+          ) : view.kind === "worker" ? (
+            <WorkerLiveView call={activeWorkerCall} />
+          ) : view.kind === "run" ? (
+            <RunDetail
+              summary={runSummary}
+              detail={detail}
+              detailLoading={detailLoading}
+              detailError={detailError}
+              detailMatches={detailDir === view.dir}
+              now={now}
+              onOpenSubsession={(sessionFile, title) =>
+                setView({ kind: "subsession", dir: view.dir, sessionFile, title })
+              }
+            />
+          ) : (
+            <SubSessionView sessionFile={view.sessionFile} />
+          )}
+        </div>
+      )}
     </>
   );
 }
@@ -459,18 +618,35 @@ export function FleetSidebarPanel({ onClose }: Props) {
 export { FleetSidebarPanel as SubagentSidebarPanel };
 
 function FleetList({
-  entries, otherActive, bridgeCalls, scope, lastError, now, onOpenRun, onOpenWorker,
+  entries,
+  otherActive,
+  bridgeCalls,
+  asyncSubagents,
+  scope,
+  lastError,
+  now,
+  onOpenRun,
+  onOpenWorker,
+  onOpenSubagent,
 }: {
   entries: FleetEntry[];
   otherActive: FleetEntry[];
   bridgeCalls: BridgeCallRecord[];
+  asyncSubagents: SubagentRecord[];
   scope: "current" | "all";
   lastError: string | null;
   now: number;
   onOpenRun: (dir: string) => void;
   onOpenWorker: (callId: string) => void;
+  onOpenSubagent: (subagentId: string) => void;
 }) {
-  if (entries.length === 0 && otherActive.length === 0 && bridgeCalls.length === 0 && !lastError) {
+  if (
+    entries.length === 0 &&
+    otherActive.length === 0 &&
+    bridgeCalls.length === 0 &&
+    asyncSubagents.length === 0 &&
+    !lastError
+  ) {
     return (
       <div className="p-4">
         <EmptyHint
@@ -478,7 +654,7 @@ function FleetList({
           title={scope === "current" ? "本会话暂无代理协作记录" : "暂无代理或召唤任务"}
         >
           {scope === "current"
-            ? "在输入框 @伙伴 召唤外部 Agent，或主会话派发 Subagent 后会在此实时呈现"
+            ? "在输入框 @伙伴 召唤外部 Agent，或主会话派发异步子代理后会在此实时呈现"
             : "未发现子代理运行产物或跨 Agent 召唤记录"}
         </EmptyHint>
       </div>
@@ -490,6 +666,63 @@ function FleetList({
 
   return (
     <div className="space-y-3 p-3">
+      {asyncSubagents.length > 0 && (
+        <section className="space-y-2">
+          <div className="px-1 text-meta font-semibold uppercase tracking-wide text-fg-4">
+            异步子代理 ({asyncSubagents.length})
+          </div>
+          <div className="space-y-2">
+            {asyncSubagents.slice(0, 30).map((sub) => {
+              const isRunning = sub.status === "running";
+              const summary = sub.lastError || sub.latestOutput || "";
+              return (
+                <button
+                  key={sub.subagentId}
+                  type="button"
+                  onClick={() => onOpenSubagent(sub.subagentId)}
+                  className="tel-card flex w-full flex-col gap-1.5 text-left transition-colors duration-fast ease-out hover:border-line-2"
+                >
+                  <div className="flex items-center gap-2">
+                    <StatusDot state={sub.status} active={isRunning} />
+                    <AgentBadge kind={sub.target} size="sm" />
+                    <span className="truncate text-label font-medium text-fg">
+                      {sub.role || AGENT_META[sub.target]?.label || sub.target}
+                    </span>
+                    {sub.turnCount > 0 && (
+                      <span className="shrink-0 rounded bg-well px-1.5 py-0.5 font-mono text-meta text-fg-3">
+                        第 {sub.turnCount} 轮
+                      </span>
+                    )}
+                    <span className="ml-auto shrink-0 text-meta text-fg-4">
+                      {fmtSubagentStatus(sub.status)}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 text-meta text-fg-4">
+                    <span className="inline-flex items-center gap-1">
+                      {sub.mode === "read_only" ? (
+                        <Lock className="h-3 w-3" />
+                      ) : (
+                        <Pencil className="h-3 w-3 text-warn" />
+                      )}
+                      {fmtSubagentMode(sub.mode)}
+                    </span>
+                    {sub.lastDurationMs != null && sub.lastDurationMs > 0 && (
+                      <span className="font-mono tabular-nums">{fmtDuration(sub.lastDurationMs)}</span>
+                    )}
+                    <span className="ml-auto font-mono">{fmtTime(sub.updatedAtMs)}</span>
+                  </div>
+                  {summary && (
+                    <div className="truncate text-meta text-fg-3" title={summary}>
+                      {summary}
+                    </div>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {bridgeCalls.length > 0 && (
         <section className="space-y-2">
           <div className="px-1 text-meta font-semibold uppercase tracking-wide text-fg-4">
@@ -1095,6 +1328,206 @@ function SubSessionView({ sessionFile }: { sessionFile: string }) {
         onStepClick={handleStepClick}
         onCollapse={() => setOpenStepId(null)}
       />
+    </div>
+  );
+}
+
+function SubagentDetailView({
+  subagentId,
+  subagent,
+}: {
+  subagentId: string;
+  subagent: SubagentRecord | null;
+}) {
+  const readSubagentDetail = useBridgeStore((s) => s.readSubagentDetail);
+  const sendSubagentUserMessage = useBridgeStore((s) => s.sendSubagentUserMessage);
+  const notify = useSessionStore((s) => s.notify);
+  const workerSession = useSessionStore((s) =>
+    subagent?.workerSessionId ? s.sessions[subagent.workerSessionId] ?? null : null,
+  );
+
+  const [detail, setDetail] = useState<SubagentDetail | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [openStepId, setOpenStepId] = useState<string | null>(null);
+  const [draft, setDraft] = useState("");
+  const [interruptCurrent, setInterruptCurrent] = useState(false);
+  const [sending, setSending] = useState(false);
+
+  const loadDetail = useCallback(async () => {
+    setLoadingDetail(true);
+    try {
+      const res = await readSubagentDetail(subagentId, 30);
+      setDetail(res);
+    } catch {
+      /* 忽略旧缓存或未落盘提示 */
+    } finally {
+      setLoadingDetail(false);
+    }
+  }, [subagentId, readSubagentDetail]);
+
+  useEffect(() => {
+    void loadDetail();
+  }, [loadDetail, subagent?.updatedAtMs]);
+
+  const handleStepClick = useCallback((entry: ChatEntry) => {
+    setOpenStepId((cur) => (cur === entry.id ? null : entry.id));
+  }, []);
+
+  if (!subagent) {
+    return (
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <Hint text="子代理记录不存在或已移除" />
+      </div>
+    );
+  }
+
+  const liveEntries = workerSession?.entries ?? [];
+  const canSendMessage = subagent.status !== "cancelled";
+  const outputText = detail?.fullOutput || subagent.latestOutput;
+
+  const handleSend = async () => {
+    const msg = draft.trim();
+    if (!msg || sending) return;
+    setSending(true);
+    try {
+      await sendSubagentUserMessage(subagent.subagentId, msg, interruptCurrent);
+      setDraft("");
+      setInterruptCurrent(false);
+      await loadDetail();
+    } catch (e) {
+      notify(`发送子代理干预指令失败: ${String(e)}`, "error");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {subagent.status === "waiting_approval" && (
+          <div className="flex items-center gap-2 border-b border-line bg-[color-mix(in_srgb,var(--warn)_10%,transparent)] px-3 py-2 text-meta text-warn">
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+            子代理正在等待主线卡片内审批操作，处理后将继续推进。
+          </div>
+        )}
+        {subagent.status === "interrupted" && (
+          <div className="flex items-center gap-2 border-b border-line bg-well px-3 py-2 text-meta text-fg-2">
+            <PauseCircle className="h-3.5 w-3.5 shrink-0 text-warn" />
+            上次运行因桌面重启中断，可在下方输入指示继续唤醒它。
+          </div>
+        )}
+        {subagent.status === "timed_out" && (
+          <div className="flex items-center gap-2 border-b border-line bg-[color-mix(in_srgb,var(--err)_8%,transparent)] px-3 py-2 text-meta text-err">
+            <TimerOff className="h-3.5 w-3.5 shrink-0" />
+            该子代理因长期不活动而自动超时停止，可发送新指令重新激活。
+          </div>
+        )}
+        {subagent.lastError && (
+          <div className="m-3 flex items-start gap-2 rounded-md bg-[color-mix(in_srgb,var(--err)_8%,transparent)] px-3 py-2 text-meta text-err">
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span className="break-words">{subagent.lastError}</span>
+          </div>
+        )}
+
+        {liveEntries.length > 0 ? (
+          <div className="fs-session">
+            <SubSessionTimeline
+              entries={liveEntries}
+              live={Boolean(workerSession?.isStreaming)}
+              streamingReplyId={workerSession?.isStreaming ? workerSession.currentAssistantId : null}
+              openStepId={openStepId}
+              onStepClick={handleStepClick}
+              onCollapse={() => setOpenStepId(null)}
+            />
+          </div>
+        ) : loadingDetail && !outputText ? (
+          <Hint icon={<Loader2 className="h-4 w-4 animate-spin text-accent" />} text="读取子代理产物与事件…" />
+        ) : outputText ? (
+          <div className="p-3 text-body text-fg">
+            <Markdown text={outputText} />
+          </div>
+        ) : (
+          <Hint
+            icon={
+              subagent.status === "running" ? (
+                <Loader2 className="h-4 w-4 animate-spin text-accent" />
+              ) : undefined
+            }
+            text={subagent.status === "running" ? "子代理正在执行，等待输出…" : "暂无输出产物"}
+          />
+        )}
+
+        {detail && detail.events.length > 0 && (
+          <div className="border-t border-line p-3">
+            <div className="mb-2 text-meta font-semibold uppercase tracking-wide text-fg-4">
+              近期轨迹 ({detail.events.length})
+            </div>
+            <div className="space-y-1.5">
+              {detail.events.slice(-12).map((ev, idx) => (
+                <div
+                  key={`${ev.ts}-${idx}`}
+                  className="flex items-start gap-2 rounded bg-well px-2.5 py-1.5 text-meta text-fg-3"
+                >
+                  <span className="shrink-0 font-mono text-fg-4">{fmtTime(ev.ts)}</span>
+                  <span className="shrink-0 font-medium text-fg-2">{ev.eventType}</span>
+                  <span className="min-w-0 flex-1 break-words text-fg-3">
+                    {ev.error || ev.message || fmtSubagentStatus(ev.status)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 底部：人工直接向子代理发消息 / 接管控制条 */}
+      {canSendMessage && (
+        <div className="shrink-0 border-t border-line bg-well/60 p-2.5">
+          <div className="mb-1.5 flex items-center justify-between text-meta text-fg-3">
+            <span>直接向子代理发消息</span>
+            {subagent.status === "running" && (
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-fg-2">
+                <input
+                  type="checkbox"
+                  checked={interruptCurrent}
+                  onChange={(e) => setInterruptCurrent(e.target.checked)}
+                  className="h-3 w-3 rounded border-line"
+                />
+                中断当前轮并重发
+              </label>
+            )}
+          </div>
+          <div className="flex items-end gap-2">
+            <textarea
+              rows={2}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleSend();
+                }
+              }}
+              placeholder={
+                subagent.status === "running"
+                  ? "输入追加提示或纠偏意见 (Enter 发送)…"
+                  : "输入继续指令唤醒子代理 (Enter 发送)…"
+              }
+              className="min-h-[48px] flex-1 resize-none rounded-md border border-line bg-card px-2.5 py-1.5 text-body text-fg placeholder:text-fg-4 focus:border-accent focus:outline-none"
+            />
+            <button
+              type="button"
+              disabled={sending || !draft.trim()}
+              onClick={() => void handleSend()}
+              className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md bg-accent px-3 text-meta font-medium text-on-accent transition-opacity duration-fast ease-out hover:opacity-90 disabled:opacity-40"
+              title="发送给该子代理"
+            >
+              {sending ? <Loader2 className="h-3 w-3 animate-spin" /> : <Send className="h-3 w-3" />}
+              发送
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -284,6 +284,7 @@ export const useSessionStore = create<SessionStore>((set, get) => {
           useBridgeStore.getState().recordSessionBridgeState(id, data.bridgeEnabled);
         }
         void useBridgeStore.getState().loadHistoryForSession(id);
+        void useBridgeStore.getState().loadSubagentsForSession(id);
         const resolvedSessionPath = data.sessionPath ?? sessionPath;
         const agentKind = normalizeAgentKind(data.agentKind ?? requestedKind);
         const capabilities = data.capabilities ?? PI_CAPABILITIES;

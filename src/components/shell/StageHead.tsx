@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
-import { Folder, Lock, MoreHorizontal, Network, PanelRight, X } from "lucide-react";
+import { Bell, BellOff, Folder, Lock, MoreHorizontal, Network, PanelRight, Play, Square, X } from "lucide-react";
 import { normalizeCwdForCompare } from "../../lib/bridge";
 import { useSessionStore } from "../../store/session";
-import { useBridgeStore } from "../../store/bridge";
+import { EMPTY_SUBAGENT_IDS, useBridgeStore } from "../../store/bridge";
 import { useUiStore } from "../../store/ui";
 import { Badge } from "../ui";
 import { AgentBadge } from "../AgentBadge";
@@ -28,9 +28,30 @@ export function StageHead() {
   const bridgeConfig = useBridgeStore((s) => s.config);
   const writeLeases = useBridgeStore((s) => s.writeLeases);
   const setSessionBridgeEnabled = useBridgeStore((s) => s.setSessionBridgeEnabled);
+  const subagentsById = useBridgeStore((s) => s.subagentsById);
+  const ownerSubagentIds = useBridgeStore((s) =>
+    activeSessionId ? (s.subagentIdsByOwner[activeSessionId] ?? EMPTY_SUBAGENT_IDS) : EMPTY_SUBAGENT_IDS,
+  );
+  const wakeupState = useBridgeStore((s) =>
+    activeSessionId ? (s.wakeupByOwner[activeSessionId] ?? null) : null,
+  );
+  const setParentAutoWake = useBridgeStore((s) => s.setParentAutoWake);
+  const resumeParentAutoWake = useBridgeStore((s) => s.resumeParentAutoWake);
+  const stopAllSubagents = useBridgeStore((s) => s.stopAllSubagents);
   const inspectorOpen = useUiStore((s) => s.inspectorOpen);
   const setInspectorOpen = useUiStore((s) => s.setInspectorOpen);
   const [menuOpen, setMenuOpen] = useState(false);
+
+  const activeSubagentCount = useMemo(() => {
+    let count = 0;
+    for (const id of ownerSubagentIds) {
+      const s = subagentsById[id];
+      if (s && (s.status === "running" || s.status === "waiting_approval")) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [ownerSubagentIds, subagentsById]);
 
   const activeWriteLease = useMemo(() => {
     const key = normalizeCwdForCompare(active?.cwd);
@@ -42,6 +63,16 @@ export function StageHead() {
     ? sessionBridgeMap[activeSessionId] ?? bridgeConfig?.enabled ?? false
     : false;
   const timingHint = active?.agentKind === "pi" ? "下轮生效" : "新会话生效";
+  const autoWakeOn = wakeupState ? wakeupState.autoWakeEnabled : true;
+  const showWakeControls = Boolean(
+    activeSessionId &&
+      (ownerSubagentIds.length > 0 ||
+        (wakeupState && (wakeupState.pendingInboxCount > 0 || wakeupState.circuitBroken || wakeupState.userDisabled))),
+  );
+  const showResumeWake = Boolean(
+    wakeupState &&
+      (wakeupState.circuitBroken || (wakeupState.pausedByAbort && wakeupState.pendingInboxCount > 0)),
+  );
 
   const toggleBridge = async () => {
     if (!activeSessionId || !active) return;
@@ -56,6 +87,42 @@ export function StageHead() {
       );
     } catch (e) {
       notify(`切换桥接状态失败: ${String(e)}`, "error");
+    }
+  };
+
+  const handleToggleAutoWake = async () => {
+    if (!activeSessionId) return;
+    try {
+      const snap = await setParentAutoWake(activeSessionId, !autoWakeOn);
+      notify(
+        snap.autoWakeEnabled
+          ? "子代理结果自动唤醒已开启"
+          : "子代理结果自动唤醒已暂停（结果暂存收件箱，可随时手动恢复）",
+        "info",
+      );
+    } catch (e) {
+      notify(`切换自动唤醒失败: ${String(e)}`, "error");
+    }
+  };
+
+  const handleResumeAutoWake = async () => {
+    if (!activeSessionId) return;
+    try {
+      await resumeParentAutoWake(activeSessionId);
+      notify("已复位自动唤醒并投递待处理子代理通知", "info");
+    } catch (e) {
+      notify(`恢复自动唤醒失败: ${String(e)}`, "error");
+    }
+  };
+
+  const handleStopAllSubagents = async () => {
+    if (!activeSessionId) return;
+    setMenuOpen(false);
+    try {
+      const count = await stopAllSubagents(activeSessionId);
+      notify(`已停止 ${count} 个活跃子代理`, "info");
+    } catch (e) {
+      notify(`停止全部子代理失败: ${String(e)}`, "error");
     }
   };
 
@@ -103,6 +170,55 @@ export function StageHead() {
       )}
 
       <div className="ml-auto flex shrink-0 items-center gap-1">
+        {showResumeWake && (
+          <button
+            type="button"
+            onClick={() => void handleResumeAutoWake()}
+            className="flex h-7 items-center gap-1.5 rounded-md border border-warn/40 bg-[color-mix(in_srgb,var(--warn)_14%,transparent)] px-2 text-meta font-medium text-warn transition duration-fast ease-out hover:bg-[color-mix(in_srgb,var(--warn)_22%,transparent)]"
+            title={
+              wakeupState?.circuitBroken
+                ? `已触发连续自动唤醒熔断 (${wakeupState.consecutiveAutoWakes}/${wakeupState.maxAutoWakeTurns})，点击恢复并继续运行`
+                : `待处理子代理通知 (${wakeupState?.pendingInboxCount ?? 0})，点击继续运行`
+            }
+          >
+            <Play className="h-3 w-3 fill-current" />
+            <span>继续运行</span>
+            {wakeupState && wakeupState.pendingInboxCount > 0 && (
+              <span className="rounded bg-warn/20 px-1 font-mono">{wakeupState.pendingInboxCount}</span>
+            )}
+          </button>
+        )}
+
+        {showWakeControls && (
+          <button
+            type="button"
+            onClick={() => void handleToggleAutoWake()}
+            className={`flex h-7 items-center gap-1.5 rounded-md border px-2 text-meta transition duration-fast ease-out ${
+              autoWakeOn
+                ? "border-transparent text-fg-3 hover:bg-hover hover:text-fg"
+                : "border-line-2 bg-well text-fg-2"
+            }`}
+            title={
+              autoWakeOn
+                ? "子代理异步回执自动唤醒主 Agent（点击可暂停）"
+                : "已暂停自动唤醒主 Agent，子代理结果将在收件箱排队"
+            }
+            aria-pressed={autoWakeOn}
+          >
+            {autoWakeOn ? (
+              <Bell className="h-[13px] w-[13px] shrink-0" />
+            ) : (
+              <BellOff className="h-[13px] w-[13px] shrink-0 text-warn" />
+            )}
+            <span className="hidden md:inline">{autoWakeOn ? "自动唤醒" : "唤醒已停"}</span>
+            {wakeupState && wakeupState.pendingInboxCount > 0 && !showResumeWake && (
+              <span className="rounded bg-accent-soft px-1 font-mono text-fg">
+                {wakeupState.pendingInboxCount}
+              </span>
+            )}
+          </button>
+        )}
+
         <button
           type="button"
           onClick={() => void toggleBridge()}
@@ -145,7 +261,16 @@ export function StageHead() {
             <>
               {/* 透明遮罩: 点击任意处关闭 */}
               <div className="fixed inset-0 z-40" onClick={() => setMenuOpen(false)} />
-              <div className="popover absolute right-0 top-full z-50 mt-1 w-40 p-1 view-in-soft">
+              <div className="popover absolute right-0 top-full z-50 mt-1 w-44 p-1 view-in-soft">
+                {activeSubagentCount > 0 && (
+                  <button
+                    onClick={() => void handleStopAllSubagents()}
+                    className="flex h-8 w-full items-center gap-2 rounded-md px-3 text-left text-body text-err transition duration-fast ease-out hover:bg-[color-mix(in_srgb,var(--err)_10%,transparent)]"
+                  >
+                    <Square className="h-[13px] w-[13px] fill-current" />
+                    停止全部子代理 ({activeSubagentCount})
+                  </button>
+                )}
                 <button
                   onClick={() => {
                     setMenuOpen(false);

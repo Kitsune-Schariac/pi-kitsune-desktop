@@ -1,4 +1,4 @@
-// 跨 Agent 召唤 / 桥接调用、配置与进程预算 store
+// 跨 Agent 召唤 / 桥接、持久化子代理线程、自动唤醒状态与进程预算 store
 import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
 import type {
@@ -14,10 +14,16 @@ import type {
   BridgeHistoryRecord,
   DelegatedInteractionEvent,
   RuntimeBudget,
+  SubagentDetail,
+  SubagentEventPayload,
+  SubagentRecord,
+  WakeupStateSnapshot,
   WriteLeaseSnapshot,
 } from "../lib/bridge";
 import { useSessionStore } from "./session";
 import { useUiStore } from "./ui";
+
+export const EMPTY_SUBAGENT_IDS: string[] = [];
 
 interface BridgeStore {
   callsById: Record<string, BridgeCallRecord>;
@@ -32,6 +38,8 @@ interface BridgeStore {
   configLoading: boolean;
   /** 检查器「代理」页签当前下钻查看的调用 ID */
   selectedWorkerCallId: string | null;
+  /** 检查器「代理」页签当前下钻查看的持久化子代理 ID */
+  selectedSubagentId: string | null;
   /** 全局运行中进程预算 */
   budget: RuntimeBudget | null;
   reclaiming: boolean;
@@ -41,8 +49,16 @@ interface BridgeStore {
   delegatedPrompts: UserPromptRequest[];
   /** 全局工作区写租约实时快照（跨单聊 / 桥接可写 / 群聊单点可写） */
   writeLeases: WriteLeaseSnapshot[];
+  /** 持久化异步子代理线程索引 (`subagentId -> SubagentRecord`) */
+  subagentsById: Record<string, SubagentRecord>;
+  /** 按父会话分组的子代理 ID 列表 */
+  subagentIdsByOwner: Record<string, string[]>;
+  /** 每个父会话的自动唤醒状态快照 */
+  wakeupByOwner: Record<string, WakeupStateSnapshot>;
 
   handleEvent: (ev: BridgeEvent) => void;
+  handleSubagentEvent: (ev: SubagentEventPayload) => void;
+  handleWakeupStateChanged: (snap: WakeupStateSnapshot) => void;
   handleDelegatedInteraction: (ev: DelegatedInteractionEvent) => void;
   handleWriteLeasesChanged: (leases: WriteLeaseSnapshot[]) => void;
   refreshWriteLeases: () => Promise<void>;
@@ -66,6 +82,8 @@ interface BridgeStore {
   dismissCall: (callId: string) => void;
   openWorkerInspector: (callId: string) => void;
   clearWorkerInspector: () => void;
+  openSubagentInspector: (subagentId: string) => void;
+  clearSubagentInspector: () => void;
   refreshBudget: () => Promise<void>;
   reclaimIdleWorkers: () => Promise<number>;
   loadConfig: () => Promise<BridgeConfig | null>;
@@ -76,6 +94,42 @@ interface BridgeStore {
     enabled: boolean,
   ) => Promise<{ enabled: boolean; effectiveTiming: "next_turn" | "new_session" }>;
   loadHistoryForSession: (ownerSessionId: string) => Promise<void>;
+  loadSubagentsForSession: (ownerSessionId: string) => Promise<void>;
+  loadAllSubagents: () => Promise<void>;
+  readSubagentDetail: (subagentId: string, tailEvents?: number) => Promise<SubagentDetail>;
+  setParentAutoWake: (ownerSessionId: string, enabled: boolean) => Promise<WakeupStateSnapshot>;
+  resumeParentAutoWake: (ownerSessionId: string) => Promise<WakeupStateSnapshot>;
+  stopSubagent: (subagentId: string) => Promise<void>;
+  stopAllSubagents: (ownerSessionId: string) => Promise<number>;
+  sendSubagentUserMessage: (
+    subagentId: string,
+    message: string,
+    interrupt?: boolean,
+  ) => Promise<void>;
+}
+
+function mergeSubagentRecords(
+  state: BridgeStore,
+  records: SubagentRecord[],
+): Pick<BridgeStore, "subagentsById" | "subagentIdsByOwner"> {
+  const subagentsById = { ...state.subagentsById };
+  const subagentIdsByOwner = { ...state.subagentIdsByOwner };
+  for (const r of records) {
+    subagentsById[r.subagentId] = r;
+    const prev = subagentIdsByOwner[r.ownerSessionId] ?? [];
+    if (!prev.includes(r.subagentId)) {
+      subagentIdsByOwner[r.ownerSessionId] = [r.subagentId, ...prev];
+    }
+    if (r.workerSessionId) {
+      useSessionStore.getState().ensureHiddenSession(r.workerSessionId, {
+        agentKind: r.target,
+        cwd: r.cwd,
+        role: "bridge",
+        label: r.role ?? undefined,
+      });
+    }
+  }
+  return { subagentsById, subagentIdsByOwner };
 }
 
 export const useBridgeStore = create<BridgeStore>((set, get) => ({
@@ -86,11 +140,32 @@ export const useBridgeStore = create<BridgeStore>((set, get) => ({
   config: null,
   configLoading: false,
   selectedWorkerCallId: null,
+  selectedSubagentId: null,
   budget: null,
   reclaiming: false,
   delegatedPermissions: [],
   delegatedPrompts: [],
   writeLeases: [],
+  subagentsById: {},
+  subagentIdsByOwner: {},
+  wakeupByOwner: {},
+
+  handleSubagentEvent: (ev) => {
+    const r = ev?.subagent;
+    if (!r?.subagentId) return;
+    set((state) => mergeSubagentRecords(state, [r]));
+    void get().refreshBudget();
+  },
+
+  handleWakeupStateChanged: (snap) => {
+    if (!snap?.ownerSessionId) return;
+    set((state) => ({
+      wakeupByOwner: {
+        ...state.wakeupByOwner,
+        [snap.ownerSessionId]: snap,
+      },
+    }));
+  },
 
   handleDelegatedInteraction: (ev) => {
     if (ev.type === "permission_request") {
@@ -307,6 +382,15 @@ export const useBridgeStore = create<BridgeStore>((set, get) => ({
 
   clearWorkerInspector: () => set({ selectedWorkerCallId: null }),
 
+  openSubagentInspector: (subagentId) => {
+    set({ selectedSubagentId: subagentId });
+    const ui = useUiStore.getState();
+    ui.setInspectorTab("agents");
+    ui.setInspectorOpen(true);
+  },
+
+  clearSubagentInspector: () => set({ selectedSubagentId: null }),
+
   refreshBudget: async () => {
     try {
       const b = await invoke<RuntimeBudget>("list_runtime_budget");
@@ -415,5 +499,82 @@ export const useBridgeStore = create<BridgeStore>((set, get) => ({
     } catch {
       /* ignore */
     }
+  },
+
+  loadSubagentsForSession: async (ownerSessionId) => {
+    if (!ownerSessionId) return;
+    try {
+      const [records, wakeup] = await Promise.all([
+        invoke<SubagentRecord[]>("list_subagents", { sessionId: ownerSessionId }),
+        invoke<WakeupStateSnapshot>("get_parent_wakeup_state", { sessionId: ownerSessionId }),
+      ]);
+      set((state) => ({
+        ...(Array.isArray(records) && records.length > 0
+          ? mergeSubagentRecords(state, records)
+          : {}),
+        wakeupByOwner: {
+          ...state.wakeupByOwner,
+          [ownerSessionId]: wakeup,
+        },
+      }));
+    } catch {
+      /* ignore */
+    }
+  },
+
+  loadAllSubagents: async () => {
+    try {
+      const records = await invoke<SubagentRecord[]>("list_subagents", { sessionId: null });
+      if (!Array.isArray(records) || records.length === 0) return;
+      set((state) => mergeSubagentRecords(state, records));
+    } catch {
+      /* ignore */
+    }
+  },
+
+  readSubagentDetail: async (subagentId, tailEvents = 50) => {
+    return await invoke<SubagentDetail>("read_subagent_detail", {
+      subagentId,
+      tailEvents,
+    });
+  },
+
+  setParentAutoWake: async (ownerSessionId, enabled) => {
+    const snap = await invoke<WakeupStateSnapshot>("set_parent_auto_wake", {
+      sessionId: ownerSessionId,
+      enabled,
+    });
+    set((state) => ({
+      wakeupByOwner: { ...state.wakeupByOwner, [ownerSessionId]: snap },
+    }));
+    return snap;
+  },
+
+  resumeParentAutoWake: async (ownerSessionId) => {
+    const snap = await invoke<WakeupStateSnapshot>("resume_parent_auto_wake", {
+      sessionId: ownerSessionId,
+    });
+    set((state) => ({
+      wakeupByOwner: { ...state.wakeupByOwner, [ownerSessionId]: snap },
+    }));
+    return snap;
+  },
+
+  stopSubagent: async (subagentId) => {
+    await invoke("stop_subagent_cmd", { subagentId });
+  },
+
+  stopAllSubagents: async (ownerSessionId) => {
+    const count = await invoke<number>("stop_all_subagents", { sessionId: ownerSessionId });
+    await get().loadSubagentsForSession(ownerSessionId);
+    return count;
+  },
+
+  sendSubagentUserMessage: async (subagentId, message, interrupt = false) => {
+    await invoke("send_subagent_user_message", {
+      subagentId,
+      message,
+      interrupt,
+    });
   },
 }));

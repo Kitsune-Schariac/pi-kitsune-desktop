@@ -18,8 +18,10 @@ use tokio_util::sync::CancellationToken;
 
 /// 全局同时存活 Agent 进程硬上限（保护桌面端内存）。
 pub const MAX_TOTAL_RUNTIMES: usize = 10;
-/// 桥接 Worker 空闲自动回收时间（4 分钟）。
+/// 临时桥接 Worker 空闲自动回收时间（4 分钟）。
 pub const IDLE_WORKER_TTL: Duration = Duration::from_secs(240);
+/// 异步持久子代理待命槽位空闲保留时间（30 分钟，避免多轮协作间隙被 4 分钟回收器误杀）。
+pub const SUBAGENT_IDLE_TTL: Duration = Duration::from_secs(1800);
 
 /// 生成 32 字节（64 位十六进制）CSPRNG 高熵实例 Token。
 pub fn generate_instance_token() -> String {
@@ -487,7 +489,8 @@ impl RuntimePool {
         count
     }
 
-    /// 回收超过 `max_idle` 的空闲 BridgeWorker（传入 `Duration::ZERO` 可一键回收全部空闲 Worker）。
+    /// 回收超过 `max_idle` 的空闲 BridgeWorker（传入 `Duration::ZERO` 可一键回收全部空闲 Worker；
+    /// 定期回收时对持久异步子代理应用更宽裕的 `SUBAGENT_IDLE_TTL`）。
     pub fn take_idle_workers(&self, max_idle: Duration) -> Vec<Arc<SessionSlot>> {
         let now = Instant::now();
         let mut removed = Vec::new();
@@ -495,15 +498,22 @@ impl RuntimePool {
             let keys: Vec<String> = g
                 .slots
                 .iter()
-                .filter_map(|(sid, slot)| {
-                    if matches!(slot.role, SessionRole::BridgeWorker { .. })
-                        && !slot.is_busy()
-                        && now.saturating_duration_since(slot.last_active_instant()) >= max_idle
-                    {
-                        Some(sid.clone())
-                    } else {
-                        None
+                .filter_map(|(sid, slot)| match &slot.role {
+                    SessionRole::BridgeWorker { subagent_id, .. } if !slot.is_busy() => {
+                        let effective_ttl = if max_idle.is_zero() {
+                            Duration::ZERO
+                        } else if subagent_id.is_some() {
+                            max_idle.max(SUBAGENT_IDLE_TTL)
+                        } else {
+                            max_idle
+                        };
+                        if now.saturating_duration_since(slot.last_active_instant()) >= effective_ttl {
+                            Some(sid.clone())
+                        } else {
+                            None
+                        }
                     }
+                    _ => None,
                 })
                 .collect();
             for k in keys {
@@ -630,9 +640,15 @@ pub async fn stop_evicted_slots(app: &AppHandle, victims: Vec<Arc<SessionSlot>>)
 
 fn eviction_priority(role: &SessionRole) -> u8 {
     match role {
-        SessionRole::BridgeWorker { .. } => 0,
-        SessionRole::RoomMember { .. } => 1,
-        SessionRole::UserPrimary => 2,
+        SessionRole::BridgeWorker {
+            subagent_id: None, ..
+        } => 0,
+        SessionRole::BridgeWorker {
+            subagent_id: Some(_),
+            ..
+        } => 1,
+        SessionRole::RoomMember { .. } => 2,
+        SessionRole::UserPrimary => 3,
     }
 }
 
