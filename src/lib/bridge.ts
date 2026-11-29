@@ -75,6 +75,9 @@ export interface BridgeConfig {
   maxCallsPerTurn: number;
   maxConcurrentTargets: number;
   defaultTimeoutSec: number;
+  defaultInactivityTimeoutSec?: number;
+  maxAutoWakeTurns?: number;
+  allowAgentWorktreeMerge?: boolean;
   claudeWorkerMaxBudgetUsd: number;
   partners: Record<string, BridgePartnerConfig>;
 }
@@ -101,12 +104,22 @@ export interface BridgeHistoryRecord {
   finishedAt: number;
 }
 
-/** 识别各后端（Pi / Codex / Claude MCP / Agy ACP）的 Kitsune 桥接咨询工具名 */
-export function isBridgeAskToolName(name?: string | null): boolean {
+/** 识别各后端（Pi / Codex / Claude MCP / Agy ACP）的 Kitsune 异步子代理与历史桥接调用工具名 */
+export function isBridgeSubagentToolName(name?: string | null): boolean {
   if (!name) return false;
   const low = name.toLowerCase();
-  return low === "kitsune_ask_agents" || low.endsWith("kitsune_ask_agents");
+  return (
+    low === "kitsune_spawn_agent" ||
+    low.endsWith("kitsune_spawn_agent") ||
+    low === "kitsune_send_agent_message" ||
+    low.endsWith("kitsune_send_agent_message") ||
+    low === "kitsune_ask_agents" ||
+    low.endsWith("kitsune_ask_agents")
+  );
 }
+
+/** 向后兼容导出别名 */
+export const isBridgeAskToolName = isBridgeSubagentToolName;
 
 export interface BridgeCallRecord {
   callId: string;

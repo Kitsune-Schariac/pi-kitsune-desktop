@@ -6,7 +6,7 @@ import type { ChatEntry } from "../../store/session";
 import { useFleetStore } from "../../store/fleet";
 import { useBridgeStore } from "../../store/bridge";
 import { useUiStore } from "../../store/ui";
-import { isBridgeAskToolName } from "../../lib/bridge";
+import { isBridgeSubagentToolName } from "../../lib/bridge";
 import { BridgeCallCard } from "../bridge/BridgeCallCard";
 import {
   SUBAGENT_TOOLS, extractAgentFromArgs, extractResultText, extractSubagentDetails,
@@ -20,6 +20,11 @@ const TOOL_ICONS: Record<string, typeof Wrench> = {
   read: FileText,
   subagent: Bot,
   subagent_wait: Bot,
+  kitsune_list_agents: Radar,
+  kitsune_spawn_agent: Bot,
+  kitsune_send_agent_message: Bot,
+  kitsune_inspect_agent: Radar,
+  kitsune_stop_agent: Bot,
   TodoWrite: ListTodo,
   todo_write: ListTodo,
   update_plan: ListTodo,
@@ -27,6 +32,23 @@ const TOOL_ICONS: Record<string, typeof Wrench> = {
   TaskUpdate: ListTodo,
   AskUserQuestion: HelpCircle,
 };
+
+function resolveToolIcon(toolName?: string): typeof Wrench {
+  if (!toolName) return Wrench;
+  if (TOOL_ICONS[toolName]) return TOOL_ICONS[toolName];
+  const low = toolName.toLowerCase();
+  if (
+    low.endsWith("kitsune_spawn_agent") ||
+    low.endsWith("kitsune_send_agent_message") ||
+    low.endsWith("kitsune_stop_agent")
+  ) {
+    return Bot;
+  }
+  if (low.endsWith("kitsune_list_agents") || low.endsWith("kitsune_inspect_agent")) {
+    return Radar;
+  }
+  return Wrench;
+}
 
 interface StepGroupProps {
   entries: ChatEntry[];
@@ -57,7 +79,7 @@ export const StepGroup = memo(function StepGroup({ entries, selectedId, revealSe
   const callIdsByToolCallId = useBridgeStore((s) => s.callIdsByToolCallId);
   const callsById = useBridgeStore((s) => s.callsById);
   const matchedBridgeCalls = entries.flatMap((entry) => {
-    if (!isBridgeAskToolName(entry.toolName)) return [];
+    if (!isBridgeSubagentToolName(entry.toolName)) return [];
     const tid = entry.toolCallId ?? entry.id;
     const ids = callIdsByToolCallId[tid] ?? [];
     return ids
@@ -127,7 +149,7 @@ function sameGroupProps(a: StepGroupProps, b: StepGroupProps): boolean {
 /** 单步一行。不订阅任何 store: 选中态由父级传入, 联动按钮用 getState 直调;
  *  点击行为由父级 onOpen 覆盖 (缺省调全局 ui.openStep) */
 function StepRow({ entry, selected, onOpen }: { entry: ChatEntry; selected: boolean; onOpen?: (entry: ChatEntry) => void }) {
-  const Icon = TOOL_ICONS[entry.toolName ?? ""] ?? Wrench;
+  const Icon = resolveToolIcon(entry.toolName);
   const subagentDetails = entry.result ? extractSubagentDetails(entry.result) : null;
   const isSubagent = SUBAGENT_TOOLS.has(entry.toolName ?? "") || !!subagentDetails;
   const agentName = extractAgentFromArgs(entry.args) || subagentDetails?.agent || entry.toolName || "";

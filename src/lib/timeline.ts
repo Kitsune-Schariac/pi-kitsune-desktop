@@ -126,6 +126,32 @@ export function summarizeStep(entry: ChatEntry): string {
       return task ? `${agent} ${task}` : agent;
     }
     const lowerTool = tool.toLowerCase();
+    // Kitsune 异步子代理 5 工具摘要（兼容 bare / Claude mcp__kitsune_bridge__* / Agy mcp_kitsune_bridge_*）
+    if (lowerTool === "kitsune_spawn_agent" || lowerTool.endsWith("kitsune_spawn_agent")) {
+      const target = typeof a.target === "string" ? a.target.trim() : "";
+      const role = typeof a.role === "string" && a.role.trim() ? ` (${a.role.trim()})` : "";
+      const firstLine = typeof a.prompt === "string" ? a.prompt.split("\n")[0].trim() : "";
+      const head = `${target}${role}`.trim();
+      if (head && firstLine) return `${head} · ${firstLine}`;
+      if (head) return head;
+    }
+    if (
+      lowerTool === "kitsune_send_agent_message" ||
+      lowerTool.endsWith("kitsune_send_agent_message")
+    ) {
+      const sid = typeof a.subagentId === "string" ? a.subagentId.trim() : "";
+      const firstLine = typeof a.message === "string" ? a.message.split("\n")[0].trim() : "";
+      if (sid && firstLine) return `${sid} · ${firstLine}`;
+      if (sid) return sid;
+    }
+    if (
+      lowerTool === "kitsune_inspect_agent" ||
+      lowerTool.endsWith("kitsune_inspect_agent") ||
+      lowerTool === "kitsune_stop_agent" ||
+      lowerTool.endsWith("kitsune_stop_agent")
+    ) {
+      if (typeof a.subagentId === "string" && a.subagentId.trim()) return a.subagentId.trim();
+    }
     // 任务清单工具 (TodoWrite / update_plan / TaskCreate / TaskUpdate) 摘要
     if (lowerTool === "todowrite" || lowerTool === "todo_write" || lowerTool === "write_todos" || lowerTool === "update_plan") {
       const list = Array.isArray(a.todos) ? a.todos : Array.isArray(a.plan) ? a.plan : null;

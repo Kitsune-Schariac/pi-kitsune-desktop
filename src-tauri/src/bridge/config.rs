@@ -35,6 +35,12 @@ pub struct BridgeConfig {
     pub max_concurrent_targets: usize,
     #[serde(default = "default_timeout_sec")]
     pub default_timeout_sec: u64,
+    #[serde(default = "default_inactivity_timeout_sec")]
+    pub default_inactivity_timeout_sec: u64,
+    #[serde(default = "default_max_auto_wake_turns")]
+    pub max_auto_wake_turns: u32,
+    #[serde(default)]
+    pub allow_agent_worktree_merge: bool,
     #[serde(default = "default_claude_budget")]
     pub claude_worker_max_budget_usd: f64,
     #[serde(default = "default_partners")]
@@ -55,6 +61,12 @@ fn default_max_concurrent_targets() -> usize {
 }
 fn default_timeout_sec() -> u64 {
     180
+}
+fn default_inactivity_timeout_sec() -> u64 {
+    600
+}
+fn default_max_auto_wake_turns() -> u32 {
+    8
 }
 fn default_claude_budget() -> f64 {
     0.5
@@ -106,6 +118,9 @@ impl Default for BridgeConfig {
             max_calls_per_turn: default_max_calls_per_turn(),
             max_concurrent_targets: default_max_concurrent_targets(),
             default_timeout_sec: default_timeout_sec(),
+            default_inactivity_timeout_sec: default_inactivity_timeout_sec(),
+            max_auto_wake_turns: default_max_auto_wake_turns(),
+            allow_agent_worktree_merge: false,
             claude_worker_max_budget_usd: default_claude_budget(),
             partners: default_partners(),
         }
@@ -118,6 +133,8 @@ impl BridgeConfig {
         self.max_calls_per_turn = self.max_calls_per_turn.clamp(1, 20);
         self.max_concurrent_targets = self.max_concurrent_targets.clamp(1, 4);
         self.default_timeout_sec = self.default_timeout_sec.clamp(30, 600);
+        self.default_inactivity_timeout_sec = self.default_inactivity_timeout_sec.clamp(120, 3600);
+        self.max_auto_wake_turns = self.max_auto_wake_turns.clamp(1, 50);
         if !self.claude_worker_max_budget_usd.is_finite()
             || self.claude_worker_max_budget_usd <= 0.0
         {
@@ -240,6 +257,9 @@ mod tests {
         cfg.max_calls_per_turn = 0;
         cfg.max_concurrent_targets = 10;
         cfg.default_timeout_sec = 5;
+        cfg.default_inactivity_timeout_sec = 99999;
+        cfg.max_auto_wake_turns = 0;
+        cfg.allow_agent_worktree_merge = true;
         cfg.claude_worker_max_budget_usd = -1.0;
 
         let saved = save_bridge_config_to(&path, cfg).unwrap();
@@ -247,6 +267,9 @@ mod tests {
         assert_eq!(saved.max_calls_per_turn, 1);
         assert_eq!(saved.max_concurrent_targets, 4);
         assert_eq!(saved.default_timeout_sec, 30);
+        assert_eq!(saved.default_inactivity_timeout_sec, 3600);
+        assert_eq!(saved.max_auto_wake_turns, 1);
+        assert!(saved.allow_agent_worktree_merge);
         assert!((saved.claude_worker_max_budget_usd - 0.5).abs() < 1e-6);
 
         let loaded = load_bridge_config_from(&path);
@@ -255,6 +278,15 @@ mod tests {
         assert!(loaded.partners.contains_key("claude"));
         assert!(loaded.partners.contains_key("agy"));
         assert!(loaded.partners.contains_key("pi"));
+
+        // 验证旧版缺少新字段的配置文件可无缝反序列化并填充安全默认值
+        let legacy_json = r#"{"enabled":true,"allowExecute":false,"maxDepth":1}"#;
+        let legacy: BridgeConfig = serde_json::from_str::<BridgeConfig>(legacy_json)
+            .unwrap()
+            .normalize();
+        assert_eq!(legacy.default_inactivity_timeout_sec, 600);
+        assert_eq!(legacy.max_auto_wake_turns, 8);
+        assert!(!legacy.allow_agent_worktree_merge);
 
         let _ = fs::remove_dir_all(&dir);
     }

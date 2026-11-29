@@ -600,7 +600,7 @@ async fn start_session(
                         "-c".into(),
                         "mcp_servers.kitsune_bridge.env_vars=[\"KITSUNE_BRIDGE_URL\",\"KITSUNE_INSTANCE_TOKEN\"]".into(),
                         "-c".into(),
-                        "mcp_servers.kitsune_bridge.tool_timeout_sec=180".into(),
+                        "mcp_servers.kitsune_bridge.tool_timeout_sec=3600".into(),
                     ];
                     instance_token = Some(tok);
                     active_bridge = true;
@@ -707,6 +707,9 @@ async fn summon_agent(
         claude_max_budget_usd: Some(0.5),
         cancel_token,
         emit_bridge_events: true,
+        subagent_id: None,
+        preferred_slot: None,
+        approval_observer: None,
     };
 
     let pool = Arc::clone(state.inner());
@@ -773,38 +776,49 @@ async fn send_prompt(
 ) -> Result<serde_json::Value, String> {
     let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
     let mut rt = slot.runtime.lock().await;
-    let acquired_lease = if matches!(slot.role, SessionRole::UserPrimary)
-        && !rt.is_read_only_mode().await
-    {
-        runtime::write_lease::global_write_leases().acquire_manual_for_primary(
+    let is_primary = matches!(slot.role, SessionRole::UserPrimary);
+    if is_primary {
+        // 人类消息清零连续自动唤醒计数与熔断状态，并标记父会话忙态防止运行中被自动唤醒打断
+        runtime::wakeup::global_wakeup_coordinator().on_human_prompt(&session_id);
+    }
+    let acquired_lease = if is_primary && !rt.is_read_only_mode().await {
+        match runtime::write_lease::global_write_leases().acquire_manual_for_primary(
             &slot.cwd,
             &session_id,
             format!("单聊 · {}", slot.agent_kind.label()),
-        )?;
-        true
+        ) {
+            Ok(()) => true,
+            Err(e) => {
+                runtime::wakeup::global_wakeup_coordinator()
+                    .on_human_prompt_aborted_or_handled(&session_id);
+                return Err(e);
+            }
+        }
     } else {
         false
     };
     let res = rt.send_prompt(message, images).await;
-    if acquired_lease {
-        let handled_locally = res
-            .as_ref()
-            .ok()
-            .and_then(|v| v.get("disposition"))
-            .and_then(|v| v.as_str())
-            == Some("handled");
-        if res.is_err() || handled_locally {
-            runtime::write_lease::global_write_leases().release_for_session(&session_id);
-        }
+    let handled_locally = res
+        .as_ref()
+        .ok()
+        .and_then(|v| v.get("disposition"))
+        .and_then(|v| v.as_str())
+        == Some("handled");
+    if is_primary && (res.is_err() || handled_locally) {
+        runtime::wakeup::global_wakeup_coordinator()
+            .on_human_prompt_aborted_or_handled(&session_id);
+    }
+    if acquired_lease && (res.is_err() || handled_locally) {
+        runtime::write_lease::global_write_leases().release_for_session(&session_id);
     }
     res
 }
 
 #[tauri::command]
 async fn abort_session(state: State<'_, SharedRuntime>, session_id: String) -> Result<(), String> {
-    // 级联中止该主会话派生的全部在途召唤/桥接调用与异步 execute 任务，并释放主会话写租约
-    let _ = state.cancel_children_of(&session_id);
-    let _ = bridge::tools::global_task_manager().cancel_all_for_owner(&session_id);
+    // D4 铁律：abort 仅中止父会话当前轮并暂停自动唤醒，仅取消临时显式召唤，不强杀后台长程子代理
+    let _ = state.cancel_ephemeral_children_of(&session_id);
+    runtime::wakeup::global_wakeup_coordinator().pause_on_abort(&session_id);
     runtime::write_lease::global_write_leases().release_for_session(&session_id);
     let slot = state.get_slot(&session_id).ok_or("session 不存在")?;
     let mut rt = slot.runtime.lock().await;
@@ -836,10 +850,17 @@ async fn send_follow_up(
 }
 
 #[tauri::command]
-async fn stop_session(state: State<'_, SharedRuntime>, session_id: String) -> Result<(), String> {
+async fn stop_session(
+    app: tauri::AppHandle,
+    state: State<'_, SharedRuntime>,
+    session_id: String,
+) -> Result<(), String> {
     bridge::tools::global_turn_budget().remove_session(&session_id);
+    let _ = runtime::subagent::global_subagent_manager()
+        .stop_all_for_owner(Some(&app), state.inner(), &session_id)
+        .await;
+    runtime::wakeup::global_wakeup_coordinator().remove_session(&session_id);
     let _ = state.cancel_children_of(&session_id);
-    let _ = bridge::tools::global_task_manager().cancel_all_for_owner(&session_id);
     runtime::write_lease::global_write_leases().release_for_session(&session_id);
     let child_workers = state.take_workers_of_owner(&session_id);
     for w in child_workers {
@@ -851,6 +872,47 @@ async fn stop_session(state: State<'_, SharedRuntime>, session_id: String) -> Re
         rt.stop().await?;
     }
     Ok(())
+}
+
+/// 切换父会话自动唤醒开关。
+#[tauri::command]
+fn set_parent_auto_wake(
+    session_id: String,
+    enabled: bool,
+) -> Result<runtime::wakeup::WakeupStateSnapshot, String> {
+    Ok(runtime::wakeup::global_wakeup_coordinator().set_auto_wake(&session_id, enabled))
+}
+
+/// 熔断或暂停后人工点击恢复自动唤醒（清零连跳计数并立即检查投递待处理回执）。
+#[tauri::command]
+fn resume_parent_auto_wake(
+    session_id: String,
+) -> Result<runtime::wakeup::WakeupStateSnapshot, String> {
+    Ok(runtime::wakeup::global_wakeup_coordinator().resume_auto_wake(&session_id))
+}
+
+/// 查询父会话当前自动唤醒状态与收件箱积压数。
+#[tauri::command]
+fn get_parent_wakeup_state(session_id: String) -> runtime::wakeup::WakeupStateSnapshot {
+    runtime::wakeup::global_wakeup_coordinator().state_snapshot(&session_id)
+}
+
+/// 一键停止指定父会话下的全部后台子代理。
+#[tauri::command]
+async fn stop_all_subagents(
+    app: tauri::AppHandle,
+    state: State<'_, SharedRuntime>,
+    session_id: String,
+) -> Result<u32, String> {
+    Ok(runtime::subagent::global_subagent_manager()
+        .stop_all_for_owner(Some(&app), state.inner(), &session_id)
+        .await)
+}
+
+/// 列出指定父会话下全部子代理记录快照。
+#[tauri::command]
+fn list_subagents(session_id: String) -> Vec<runtime::subagent::SubagentRecord> {
+    runtime::subagent::global_subagent_manager().list_for_owner(&session_id)
 }
 
 // --- 模型与思考级别控制 (带 sessionId) ---
@@ -1069,6 +1131,7 @@ pub fn run() {
             runtime::write_lease::global_write_leases().set_app_handle(app.handle().clone());
             let hub = Arc::new(AgentEventHub::new(app.handle().clone()));
             let pool: SharedRuntime = Arc::new(RuntimePool::new(hub));
+            runtime::wakeup::global_wakeup_coordinator().init(app.handle().clone(), Arc::clone(&pool));
             app.manage(Arc::clone(&pool));
 
             // 0. 启动时清理历史遗留的临时无密钥 MCP 配置文件
@@ -1120,6 +1183,8 @@ pub fn run() {
             start_session, send_prompt, abort_session, stop_session,
             send_steer, send_follow_up,
             summon_agent, cancel_summon, list_runtime_budget, reclaim_idle_workers,
+            set_parent_auto_wake, resume_parent_auto_wake, get_parent_wakeup_state,
+            stop_all_subagents, list_subagents,
             runtime::write_lease::list_write_leases,
             set_session_bridge_enabled,
             bridge::config::read_bridge_config, bridge::config::write_bridge_config,
