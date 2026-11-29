@@ -5,14 +5,16 @@
 import fs from "node:fs";
 import path from "node:path";
 
-const BRIDGE_TOOL_NAMES = [
+const CORE_BRIDGE_TOOL_NAMES = [
   "kitsune_list_agents",
   "kitsune_spawn_agent",
   "kitsune_send_agent_message",
   "kitsune_inspect_agent",
   "kitsune_stop_agent",
 ];
-const BRIDGE_TOOLS = new Set(BRIDGE_TOOL_NAMES);
+const MERGE_WORKTREE_TOOL_NAME = "kitsune_merge_agent_worktree";
+const ALL_BRIDGE_TOOL_NAMES = [...CORE_BRIDGE_TOOL_NAMES, MERGE_WORKTREE_TOOL_NAME];
+const BRIDGE_TOOLS = new Set(ALL_BRIDGE_TOOL_NAMES);
 const DEFAULT_READONLY_TOOLS = ["read", "grep", "find", "ls"];
 
 function isPathInsideCwd(rawPath, cwd) {
@@ -72,12 +74,17 @@ export default function kitsuneControlExt(pi) {
     confineToCwd: envConfineCwd,
     bridgeEnabled: false,
     allowExecute: false,
+    allowAgentWorktreeMerge: false,
     readonlyAllowTools: DEFAULT_READONLY_TOOLS,
   };
 
   function activeBridgeToolsFor(policy) {
     if (!policy.bridgeEnabled) return [];
-    return [...BRIDGE_TOOL_NAMES];
+    const list = [...CORE_BRIDGE_TOOL_NAMES];
+    if (policy.allowExecute && policy.allowAgentWorktreeMerge) {
+      list.push(MERGE_WORKTREE_TOOL_NAME);
+    }
+    return list;
   }
 
   function computeAllowedSet(policy) {
@@ -298,7 +305,7 @@ export default function kitsuneControlExt(pi) {
         },
         cleanupWorktree: {
           type: "boolean",
-          description: "Optional flag reserved for stage 3 worktree cleanup.",
+          description: "When true, remove the isolated git worktree directory and branch (for mode='worktree').",
         },
       },
       required: ["subagentId"],
@@ -306,6 +313,37 @@ export default function kitsuneControlExt(pi) {
     },
     execute(toolCallId, params, signal) {
       return callBridgeTool("kitsune_stop_agent", toolCallId, params, signal);
+    },
+  });
+
+  pi.registerTool({
+    name: "kitsune_merge_agent_worktree",
+    label: "Kitsune Merge Agent Worktree",
+    defaultActive: false,
+    description:
+      "Merge a completed 'worktree' subagent branch back into the main workspace branch using --no-ff.",
+    promptSnippet: "Merge a Kitsune worktree subagent branch",
+    parameters: {
+      type: "object",
+      properties: {
+        subagentId: {
+          type: "string",
+          description: "Worktree subagent ID to merge.",
+        },
+        commitMessage: {
+          type: "string",
+          description: "Optional commit message for snapshotting/merging.",
+        },
+        cleanupAfterMerge: {
+          type: "boolean",
+          description: "When true, clean up the worktree and branch after merging.",
+        },
+      },
+      required: ["subagentId"],
+      additionalProperties: false,
+    },
+    execute(toolCallId, params, signal) {
+      return callBridgeTool("kitsune_merge_agent_worktree", toolCallId, params, signal);
     },
   });
 
@@ -325,6 +363,7 @@ export default function kitsuneControlExt(pi) {
           confineToCwd: Boolean(remote.confineToCwd ?? envConfineCwd),
           bridgeEnabled: Boolean(remote.bridgeEnabled),
           allowExecute: Boolean(remote.allowExecute),
+          allowAgentWorktreeMerge: Boolean(remote.allowAgentWorktreeMerge),
           readonlyAllowTools: Array.isArray(remote.readonlyAllowTools)
             ? remote.readonlyAllowTools
             : DEFAULT_READONLY_TOOLS,
@@ -339,6 +378,7 @@ export default function kitsuneControlExt(pi) {
         accessMode: stayReadOnly ? "read_only" : currentPolicy.accessMode,
         bridgeEnabled: false,
         allowExecute: false,
+        allowAgentWorktreeMerge: false,
       };
     }
     applyToolsForPolicy(currentPolicy);

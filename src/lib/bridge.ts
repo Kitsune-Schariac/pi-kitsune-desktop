@@ -156,6 +156,48 @@ export interface WakeupStateSnapshot {
   parentTurnBusy: boolean;
 }
 
+export interface WorktreeDiffFile {
+  path: string;
+  status: string;
+}
+
+export interface WorktreeDiffReport {
+  subagentId: string;
+  repoRoot: string;
+  worktreePath: string;
+  branch: string;
+  baseCommit: string;
+  currentHead: string;
+  changedFiles: WorktreeDiffFile[];
+  patch: string;
+  hasUncommittedChanges: boolean;
+  dirtyFiles: string[];
+  merged: boolean;
+  cleaned: boolean;
+}
+
+export interface WorktreeMergeResult {
+  subagentId: string;
+  repoRoot: string;
+  branch: string;
+  targetBranch: string;
+  mergedCommit: string;
+  conflicted: boolean;
+  conflictFiles: string[];
+  worktreeCleaned?: boolean;
+  cleanupWarning?: string;
+  message: string;
+}
+
+export interface WorktreeCleanupResult {
+  subagentId: string;
+  branch: string;
+  worktreePath: string;
+  branchDeleted: boolean;
+  removed: boolean;
+  message: string;
+}
+
 export interface BridgeHistoryRecord {
   callId: string;
   kind: BridgeCallKind;

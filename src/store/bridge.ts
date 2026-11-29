@@ -18,6 +18,9 @@ import type {
   SubagentEventPayload,
   SubagentRecord,
   WakeupStateSnapshot,
+  WorktreeCleanupResult,
+  WorktreeDiffReport,
+  WorktreeMergeResult,
   WriteLeaseSnapshot,
 } from "../lib/bridge";
 import { useSessionStore } from "./session";
@@ -106,6 +109,12 @@ interface BridgeStore {
     message: string,
     interrupt?: boolean,
   ) => Promise<void>;
+  loadSubagentWorktreeDiff: (subagentId: string) => Promise<WorktreeDiffReport>;
+  mergeSubagentWorktree: (
+    subagentId: string,
+    opts?: { commitMessage?: string; cleanupAfterMerge?: boolean },
+  ) => Promise<WorktreeMergeResult>;
+  cleanupSubagentWorktree: (subagentId: string, force?: boolean) => Promise<WorktreeCleanupResult>;
 }
 
 function mergeSubagentRecords(
@@ -575,6 +584,27 @@ export const useBridgeStore = create<BridgeStore>((set, get) => ({
       subagentId,
       message,
       interrupt,
+    });
+  },
+
+  loadSubagentWorktreeDiff: async (subagentId) => {
+    return await invoke<WorktreeDiffReport>("subagent_worktree_diff", {
+      subagentId,
+    });
+  },
+
+  mergeSubagentWorktree: async (subagentId, opts) => {
+    return await invoke<WorktreeMergeResult>("subagent_worktree_merge", {
+      subagentId,
+      commitMessage: opts?.commitMessage ?? null,
+      cleanupAfterMerge: opts?.cleanupAfterMerge ?? false,
+    });
+  },
+
+  cleanupSubagentWorktree: async (subagentId, force = false) => {
+    return await invoke<WorktreeCleanupResult>("subagent_worktree_cleanup", {
+      subagentId,
+      force,
     });
   },
 }));

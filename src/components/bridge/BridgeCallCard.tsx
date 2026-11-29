@@ -38,6 +38,7 @@ import { useSessionStore } from "../../store/session";
 import { AgentBadge } from "../AgentBadge";
 import { Markdown } from "../Markdown";
 import { DelegatedInteractionInline } from "./DelegatedInteractionInline";
+import { WorktreeControls } from "./WorktreeControls";
 
 export const BridgeCallCard = memo(function BridgeCallCard({
   call,
@@ -349,6 +350,10 @@ export const BridgeCallCard = memo(function BridgeCallCard({
               <AlertCircle className="mt-1 h-[14px] w-[14px] shrink-0" />
               <span className="break-words">{call.error}</span>
             </div>
+          )}
+
+          {matchedSubagent && matchedSubagent.mode === "worktree" && (
+            <WorktreeControls subagent={matchedSubagent} compact />
           )}
 
           {/* 工具统计 + 真实用量（缺省诚实显示无数据） */}

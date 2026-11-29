@@ -8,7 +8,7 @@ import {
   Bot, Cpu, Clock, Coins, ListChecks, ChevronRight, ChevronLeft,
   X, RefreshCw, Loader2, AlertCircle, FileText, Database, MessageSquareText,
   ChevronDown, CheckCircle2, Wrench, Lock, ArrowRight, Square, Trash2,
-  PauseCircle, Pencil, Send, ShieldAlert, TimerOff,
+  GitBranch, PauseCircle, Pencil, Send, ShieldAlert, TimerOff,
 } from "lucide-react";
 import {
   useFleetStore, toArtifactEntry, toStreamEntry, parseSessionUuid,
@@ -25,6 +25,7 @@ import type {
   SubagentStatus,
 } from "../lib/bridge";
 import { AgentBadge } from "./AgentBadge";
+import { WorktreeControls } from "./bridge/WorktreeControls";
 import { Markdown } from "./Markdown";
 import { useFleetStreamEntries } from "../hooks/useFleetStreamEntries";
 import { buildTimeline } from "../lib/timeline";
@@ -701,11 +702,18 @@ function FleetList({
                     <span className="inline-flex items-center gap-1">
                       {sub.mode === "read_only" ? (
                         <Lock className="h-3 w-3" />
+                      ) : sub.mode === "worktree" ? (
+                        <GitBranch className="h-3 w-3 text-accent" />
                       ) : (
                         <Pencil className="h-3 w-3 text-warn" />
                       )}
                       {fmtSubagentMode(sub.mode)}
                     </span>
+                    {sub.branch && (
+                      <span className="truncate font-mono text-fg-3" title={sub.branch}>
+                        {sub.branch}
+                      </span>
+                    )}
                     {sub.lastDurationMs != null && sub.lastDurationMs > 0 && (
                       <span className="font-mono tabular-nums">{fmtDuration(sub.lastDurationMs)}</span>
                     )}
@@ -1426,6 +1434,12 @@ function SubagentDetailView({
           <div className="m-3 flex items-start gap-2 rounded-md bg-[color-mix(in_srgb,var(--err)_8%,transparent)] px-3 py-2 text-meta text-err">
             <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <span className="break-words">{subagent.lastError}</span>
+          </div>
+        )}
+
+        {subagent.mode === "worktree" && (
+          <div className="border-b border-line p-3">
+            <WorktreeControls subagent={subagent} />
           </div>
         )}
 

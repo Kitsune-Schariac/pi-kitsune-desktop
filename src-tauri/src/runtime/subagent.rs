@@ -10,6 +10,10 @@ use crate::bridge::history::{save_bridge_history_record, BridgeHistoryRecord};
 use crate::runtime::invoker::{invoke_agent, InvokeOutput, InvokeRequest, ToolCountSummary};
 use crate::runtime::pool::{generate_instance_token, RuntimePool};
 use crate::runtime::wakeup::{global_wakeup_coordinator, ParentInboxEntry};
+use crate::runtime::worktree::{
+    cleanup_subagent_worktree, inspect_worktree_diff as inspect_wt_diff, merge_subagent_worktree,
+    prepare_subagent_worktree, WorktreeCleanupResult, WorktreeDiffReport,
+};
 use crate::runtime::write_lease::{global_write_leases, LeaseHolder, WriteLeaseGuard};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -540,18 +544,25 @@ impl SubagentManager {
         pool: &Arc<RuntimePool>,
         params: SpawnSubagentParams,
     ) -> Result<Value, (u16, String)> {
-        if params.mode == SubagentMode::Worktree {
-            return Err((
-                400,
-                "mode='worktree' 隔离与自动合并闭环将在阶段 3 启用；当前请使用 mode='read_only'（默认只读）或 mode='shared_write'（同工作区互斥写入）。".into(),
-            ));
-        }
-
         let ts = now_ms();
         let subagent_id = format!("sa_{}_{}", ts, &generate_instance_token()[..6]);
         let call_id = format!("bc_{}_{}", ts, &generate_instance_token()[..8]);
 
-        let lease_guard = if params.mode == SubagentMode::SharedWrite {
+        let worktree_handle = if params.mode == SubagentMode::Worktree {
+            match prepare_subagent_worktree(&params.cwd, &subagent_id) {
+                Ok(h) => Some(h),
+                Err(e) => return Err((400, e)),
+            }
+        } else {
+            None
+        };
+
+        let effective_cwd = worktree_handle
+            .as_ref()
+            .map(|h| h.worktree_path.clone())
+            .unwrap_or_else(|| params.cwd.clone());
+
+        let lease_guard = if params.mode != SubagentMode::ReadOnly {
             let holder = LeaseHolder::BridgeExecute {
                 owner_session_id: params.owner_session_id.clone(),
                 call_id: call_id.clone(),
@@ -563,13 +574,29 @@ impl SubagentManager {
                     subagent_id
                 ),
             };
-            match global_write_leases().acquire_or_transfer_from_parent(
-                &params.cwd,
-                &params.owner_session_id,
-                holder,
-            ) {
+            let res = if params.mode == SubagentMode::Worktree {
+                global_write_leases().try_acquire(&effective_cwd, holder)
+            } else {
+                global_write_leases().acquire_or_transfer_from_parent(
+                    &effective_cwd,
+                    &params.owner_session_id,
+                    holder,
+                )
+            };
+            match res {
                 Ok(g) => Some(g),
-                Err(e) => return Err((409, e)),
+                Err(e) => {
+                    if let Some(ref wt) = worktree_handle {
+                        let _ = cleanup_subagent_worktree(
+                            &subagent_id,
+                            &wt.repo_root,
+                            &wt.worktree_path,
+                            &wt.branch,
+                            true,
+                        );
+                    }
+                    return Err((409, e));
+                }
             }
         } else {
             None
@@ -590,14 +617,14 @@ impl SubagentManager {
             role: params.role.clone(),
             mode: params.mode,
             status: SubagentStatus::Running,
-            cwd: params.cwd.clone(),
+            cwd: effective_cwd,
             worker_session_id: None,
             remote_session_id: None,
             native_session_path: None,
-            repo_root: None,
-            base_commit: None,
-            branch: None,
-            worktree_path: None,
+            repo_root: worktree_handle.as_ref().map(|h| h.repo_root.clone()),
+            base_commit: worktree_handle.as_ref().map(|h| h.base_commit.clone()),
+            branch: worktree_handle.as_ref().map(|h| h.branch.clone()),
+            worktree_path: worktree_handle.as_ref().map(|h| h.worktree_path.clone()),
             worktree_merged: false,
             worktree_cleaned: false,
             output_path,
@@ -681,6 +708,9 @@ impl SubagentManager {
             "mode": params.mode.as_str(),
             "status": "running",
             "turnCount": 1,
+            "branch": worktree_handle.as_ref().map(|h| h.branch.clone()),
+            "worktreePath": worktree_handle.as_ref().map(|h| h.worktree_path.clone()),
+            "setupCopied": worktree_handle.as_ref().map(|h| h.setup_copied.clone()).unwrap_or_default(),
             "notice": "Subagent started asynchronously in background. Do NOT poll kitsune_inspect_agent in a loop; end your turn or continue independent work, and Kitsune will wake you automatically when it finishes or needs attention.",
         }))
     }
@@ -776,6 +806,12 @@ impl SubagentManager {
                 if entry.record.owner_session_id != owner {
                     return Err((403, "无权操作其他会话派生的子代理".into()));
                 }
+            }
+            if entry.record.mode == SubagentMode::Worktree && entry.record.worktree_cleaned {
+                return Err((
+                    409,
+                    "该子代理的 Worktree 已被清理，无法继续在其隔离目录上执行。".into(),
+                ));
             }
             if entry.record.status.is_active() {
                 if interrupt {
@@ -1138,15 +1174,16 @@ impl SubagentManager {
         list
     }
 
-    /// 显式停止单个子代理并释放槽位资源（不向 `ParentInbox` 触发唤醒）。
+    /// 显式停止单个子代理并释放槽位资源（不向 `ParentInbox` 触发唤醒；可选清理 worktree）。
     pub async fn stop_subagent(
         &self,
         app: &AppHandle,
         pool: &Arc<RuntimePool>,
         owner_session_id: &str,
         subagent_id: &str,
+        cleanup_worktree: bool,
     ) -> Result<Value, (u16, String)> {
-        self.stop_subagent_inner(app, pool, Some(owner_session_id), subagent_id)
+        self.stop_subagent_inner(app, pool, Some(owner_session_id), subagent_id, cleanup_worktree)
             .await
     }
 
@@ -1156,7 +1193,7 @@ impl SubagentManager {
         pool: &Arc<RuntimePool>,
         subagent_id: &str,
     ) -> Result<Value, String> {
-        self.stop_subagent_inner(app, pool, None, subagent_id)
+        self.stop_subagent_inner(app, pool, None, subagent_id, false)
             .await
             .map_err(|(_, e)| e)
     }
@@ -1167,9 +1204,10 @@ impl SubagentManager {
         pool: &Arc<RuntimePool>,
         expected_owner: Option<&str>,
         subagent_id: &str,
+        cleanup_worktree: bool,
     ) -> Result<Value, (u16, String)> {
         self.ensure_all_loaded();
-        let (cancel, worker_sid, updated_record) = {
+        let (cancel, done, worker_sid, mut updated_record) = {
             let mut g = self
                 .entries
                 .lock()
@@ -1185,6 +1223,7 @@ impl SubagentManager {
             let turn = entry.active_turn_id;
             entry.superseded_turns.insert(turn);
             let cancel = entry.active_cancel.take();
+            let done = entry.in_flight_done.clone();
             let worker_sid = entry.record.worker_session_id.take();
             if entry.record.status.is_active() {
                 entry.record.status = SubagentStatus::Cancelled;
@@ -1192,7 +1231,7 @@ impl SubagentManager {
                 entry.record.last_error = Some("已由用户或主会话停止".into());
                 entry.record.updated_at_ms = now_ms();
             }
-            (cancel, worker_sid, entry.record.clone())
+            (cancel, done, worker_sid, entry.record.clone())
         };
 
         if let Some(tok) = cancel {
@@ -1204,6 +1243,37 @@ impl SubagentManager {
                 let _ = rt.stop().await;
             }
         }
+        if let Some(notify) = done {
+            let _ = tokio::time::timeout(Duration::from_millis(1500), notify.notified()).await;
+        }
+
+        let mut worktree_cleanup_error: Option<String> = None;
+        if cleanup_worktree
+            && updated_record.mode == SubagentMode::Worktree
+            && !updated_record.worktree_cleaned
+        {
+            if let (Some(repo_root), Some(wt_path), Some(branch)) = (
+                updated_record.repo_root.as_deref(),
+                updated_record.worktree_path.as_deref(),
+                updated_record.branch.as_deref(),
+            ) {
+                match cleanup_subagent_worktree(subagent_id, repo_root, wt_path, branch, true) {
+                    Ok(_) => {
+                        let mut g = self
+                            .entries
+                            .lock()
+                            .map_err(|_| (500, "子代理管理器锁异常".to_string()))?;
+                        if let Some(entry) = g.get_mut(subagent_id) {
+                            entry.record.worktree_cleaned = true;
+                            entry.record.updated_at_ms = now_ms();
+                            updated_record = entry.record.clone();
+                        }
+                    }
+                    Err(e) => worktree_cleanup_error = Some(e),
+                }
+            }
+        }
+
         self.persist_meta(&updated_record);
         self.append_event(
             &updated_record.owner_session_id,
@@ -1220,7 +1290,245 @@ impl SubagentManager {
             "subagentId": subagent_id,
             "status": updated_record.status.as_str(),
             "stopped": true,
+            "worktreeCleaned": updated_record.worktree_cleaned,
+            "worktreeCleanupError": worktree_cleanup_error,
         }))
+    }
+
+    pub fn inspect_worktree_diff(
+        &self,
+        expected_owner: Option<&str>,
+        subagent_id: &str,
+    ) -> Result<WorktreeDiffReport, (u16, String)> {
+        self.ensure_all_loaded();
+        let rec = {
+            let g = self
+                .entries
+                .lock()
+                .map_err(|_| (500, "子代理管理器锁异常".to_string()))?;
+            let Some(entry) = g.get(subagent_id) else {
+                return Err((404, format!("子代理 {subagent_id} 不存在")));
+            };
+            if let Some(owner) = expected_owner {
+                if entry.record.owner_session_id != owner {
+                    return Err((403, "无权查看其他会话子代理的 Worktree Diff".into()));
+                }
+            }
+            entry.record.clone()
+        };
+        if rec.mode != SubagentMode::Worktree {
+            return Err((400, "仅 mode='worktree' 子代理支持独立 Diff 审阅".into()));
+        }
+        let (Some(repo_root), Some(wt_path), Some(branch), Some(base_commit)) = (
+            rec.repo_root.as_deref(),
+            rec.worktree_path.as_deref(),
+            rec.branch.as_deref(),
+            rec.base_commit.as_deref(),
+        ) else {
+            return Err((400, "子代理缺少 Worktree 元信息，无法生成 Diff".into()));
+        };
+        inspect_wt_diff(
+            &rec.subagent_id,
+            repo_root,
+            wt_path,
+            branch,
+            base_commit,
+            rec.worktree_merged,
+            rec.worktree_cleaned,
+        )
+        .map_err(|e| (500, e))
+    }
+
+    pub fn merge_worktree(
+        &self,
+        app: Option<&AppHandle>,
+        expected_owner: Option<&str>,
+        subagent_id: &str,
+        commit_message: Option<&str>,
+        cleanup_after_merge: bool,
+    ) -> Result<Value, (u16, String)> {
+        self.ensure_all_loaded();
+        let rec = {
+            let g = self
+                .entries
+                .lock()
+                .map_err(|_| (500, "子代理管理器锁异常".to_string()))?;
+            let Some(entry) = g.get(subagent_id) else {
+                return Err((404, format!("子代理 {subagent_id} 不存在")));
+            };
+            if let Some(owner) = expected_owner {
+                if entry.record.owner_session_id != owner {
+                    return Err((403, "无权合并其他会话子代理的 Worktree".into()));
+                }
+            }
+            if entry.record.status.is_active() {
+                return Err((
+                    409,
+                    "子代理仍在运行或等待审批中，请待本轮结束后再执行合并。".into(),
+                ));
+            }
+            entry.record.clone()
+        };
+        if rec.mode != SubagentMode::Worktree {
+            return Err((400, "仅 mode='worktree' 子代理支持合并分支".into()));
+        }
+        let (Some(repo_root), Some(wt_path), Some(branch)) = (
+            rec.repo_root.as_deref(),
+            rec.worktree_path.as_deref(),
+            rec.branch.as_deref(),
+        ) else {
+            return Err((400, "子代理缺少 Worktree 分支元信息".into()));
+        };
+        if rec.worktree_cleaned && !rec.worktree_merged {
+            return Err((409, "Worktree 分支已被清理，无法执行合并".into()));
+        }
+
+        let merge_res = merge_subagent_worktree(
+            subagent_id,
+            repo_root,
+            wt_path,
+            branch,
+            commit_message,
+        )
+        .map_err(|e| (409, e))?;
+
+        let mut cleaned_now = rec.worktree_cleaned;
+        let mut cleanup_note: Option<String> = None;
+        if !merge_res.conflicted {
+            if cleanup_after_merge && !rec.worktree_cleaned {
+                match cleanup_subagent_worktree(subagent_id, repo_root, wt_path, branch, false) {
+                    Ok(_) => cleaned_now = true,
+                    Err(e) => cleanup_note = Some(e),
+                }
+            }
+            let updated_record = {
+                let mut g = self
+                    .entries
+                    .lock()
+                    .map_err(|_| (500, "子代理管理器锁异常".to_string()))?;
+                let Some(entry) = g.get_mut(subagent_id) else {
+                    return Err((404, format!("子代理 {subagent_id} 不存在")));
+                };
+                entry.record.worktree_merged = true;
+                entry.record.worktree_cleaned = cleaned_now;
+                entry.record.updated_at_ms = now_ms();
+                entry.record.clone()
+            };
+            self.persist_meta(&updated_record);
+            self.append_event(
+                &updated_record.owner_session_id,
+                &updated_record.subagent_id,
+                "worktree_merged",
+                updated_record.status,
+                updated_record.turn_count,
+                Some(merge_res.message.clone()),
+                cleanup_note.clone(),
+            );
+            if let Some(a) = app {
+                emit_subagent_event(a, "updated", &updated_record);
+            }
+        } else {
+            self.append_event(
+                &rec.owner_session_id,
+                &rec.subagent_id,
+                "worktree_merge_conflict",
+                rec.status,
+                rec.turn_count,
+                Some(merge_res.message.clone()),
+                None,
+            );
+        }
+
+        let mut val = serde_json::to_value(&merge_res)
+            .map_err(|e| (500, format!("序列化合并结果失败: {e}")))?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("worktreeCleaned".into(), Value::Bool(cleaned_now));
+            if let Some(note) = cleanup_note {
+                obj.insert("cleanupWarning".into(), Value::String(note));
+            }
+        }
+        Ok(val)
+    }
+
+    pub fn cleanup_worktree(
+        &self,
+        app: Option<&AppHandle>,
+        expected_owner: Option<&str>,
+        subagent_id: &str,
+        force: bool,
+    ) -> Result<WorktreeCleanupResult, (u16, String)> {
+        self.ensure_all_loaded();
+        let rec = {
+            let g = self
+                .entries
+                .lock()
+                .map_err(|_| (500, "子代理管理器锁异常".to_string()))?;
+            let Some(entry) = g.get(subagent_id) else {
+                return Err((404, format!("子代理 {subagent_id} 不存在")));
+            };
+            if let Some(owner) = expected_owner {
+                if entry.record.owner_session_id != owner {
+                    return Err((403, "无权清理其他会话子代理的 Worktree".into()));
+                }
+            }
+            if entry.record.status.is_active() {
+                return Err((
+                    409,
+                    "子代理仍在运行中，请先停止该子代理后再清理其 Worktree。".into(),
+                ));
+            }
+            entry.record.clone()
+        };
+        if rec.mode != SubagentMode::Worktree {
+            return Err((400, "仅 mode='worktree' 子代理支持清理 Worktree".into()));
+        }
+        let (Some(repo_root), Some(wt_path), Some(branch)) = (
+            rec.repo_root.as_deref(),
+            rec.worktree_path.as_deref(),
+            rec.branch.as_deref(),
+        ) else {
+            return Err((400, "子代理缺少 Worktree 路径元信息".into()));
+        };
+        if rec.worktree_cleaned {
+            return Ok(WorktreeCleanupResult {
+                subagent_id: subagent_id.to_string(),
+                branch: branch.to_string(),
+                worktree_path: wt_path.to_string(),
+                branch_deleted: true,
+                removed: false,
+                message: "Worktree 此前已清理".to_string(),
+            });
+        }
+
+        let res = cleanup_subagent_worktree(subagent_id, repo_root, wt_path, branch, force)
+            .map_err(|e| (409, e))?;
+
+        let updated_record = {
+            let mut g = self
+                .entries
+                .lock()
+                .map_err(|_| (500, "子代理管理器锁异常".to_string()))?;
+            let Some(entry) = g.get_mut(subagent_id) else {
+                return Err((404, format!("子代理 {subagent_id} 不存在")));
+            };
+            entry.record.worktree_cleaned = true;
+            entry.record.updated_at_ms = now_ms();
+            entry.record.clone()
+        };
+        self.persist_meta(&updated_record);
+        self.append_event(
+            &updated_record.owner_session_id,
+            &updated_record.subagent_id,
+            "worktree_cleaned",
+            updated_record.status,
+            updated_record.turn_count,
+            Some(res.message.clone()),
+            None,
+        );
+        if let Some(a) = app {
+            emit_subagent_event(a, "updated", &updated_record);
+        }
+        Ok(res)
     }
 
     /// 停止指定父会话拥有的全部子代理（供 UI「全部停止」及 `stop_session` 调用）。

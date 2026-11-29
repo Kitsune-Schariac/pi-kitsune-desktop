@@ -13,7 +13,7 @@ use std::os::windows::process::CommandExt;
 /// 统一 git 调用入口: 在 cwd 下执行 `git -c core.quotepath=false <args>`, UTF-8 解码 stdout。
 /// - spawn 失败 (git 不在 PATH) → 中文提示, 不抛 OS 原始错误
 /// - 非零退出码 → Err(stderr 原文), 由调用方决定上抛还是识别为「非仓库」正常状态
-fn run_git(cwd: &str, args: &[&str]) -> Result<String, String> {
+pub(crate) fn run_git(cwd: &str, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.current_dir(cwd)
         // core.quotepath=false: git 默认把非 ASCII 路径转义成 "\344\270\255..." 八进制,

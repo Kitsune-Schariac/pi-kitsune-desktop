@@ -125,11 +125,11 @@ export function BridgePanel() {
               <div className="space-y-1">
                 <div className="flex flex-wrap items-center gap-2 text-lead font-semibold text-fg">
                   <ShieldAlert className="h-4 w-4 text-warn" />
-                  <span>允许可写委派（mode = execute）</span>
+                  <span>允许可写委派（mode = worktree / shared_write）</span>
                   <Badge tone="warn">高权限 · 默认关闭</Badge>
                 </div>
                 <p className="text-label text-fg-3">
-                  开启后，主 Agent 可将单目标改码/命令任务委派给指定伙伴（禁止多目标并行写），并额外暴露异步任务等待/取消工具。所有写入严格受全局工作区写租约仲裁（同一目录互斥，独立 Git Worktree 可并行），危险审批将就地内嵌在调用卡片内，等待人工点击期间自动暂停超时计时。
+                  开启后，主 Agent 可派发可写异步子代理：推荐 <code>worktree</code> 模式在独立 Git 分支并行改码；<code>shared_write</code> 则与主会话共享当前目录互斥写租约，危险审批将在卡片就地弹出。
                 </p>
               </div>
               <div className="flex shrink-0 items-center gap-2">
@@ -140,6 +140,31 @@ export function BridgePanel() {
                 />
                 <span className="text-label font-medium text-fg">
                   {cfg.allowExecute ? "已开启" : "已关闭"}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex items-start justify-between gap-4 border-t border-line pt-4">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2 text-lead font-semibold text-fg">
+                  <span>授权主 Agent 自动合并 Worktree 分支</span>
+                  <Badge>默认人工审阅后合并</Badge>
+                </div>
+                <p className="text-label text-fg-3">
+                  开启后（需同时开启可写委派），额外暴露 <code>kitsune_merge_agent_worktree</code> 工具；默认关闭时仅由用户在卡片或「代理」面板审阅 Diff 后手动合并，防止静默合入未验收代码。
+                </p>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <Switch
+                  checked={cfg.allowAgentWorktreeMerge}
+                  disabled={!cfg.allowExecute}
+                  onChange={(checked) =>
+                    setCfg({ ...cfg, allowAgentWorktreeMerge: checked })
+                  }
+                  ariaLabel="授权主 Agent 自动合并 Worktree 分支"
+                />
+                <span className="text-label font-medium text-fg">
+                  {cfg.allowAgentWorktreeMerge ? "已授权" : "仅人工"}
                 </span>
               </div>
             </div>

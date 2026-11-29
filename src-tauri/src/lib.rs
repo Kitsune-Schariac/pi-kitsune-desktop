@@ -966,6 +966,47 @@ async fn stop_subagent_cmd(
         .await
 }
 
+/// 审阅 `mode="worktree"` 子代理独立分支变更 Diff。
+#[tauri::command]
+fn subagent_worktree_diff(
+    subagent_id: String,
+) -> Result<runtime::worktree::WorktreeDiffReport, String> {
+    runtime::subagent::global_subagent_manager()
+        .inspect_worktree_diff(None, &subagent_id)
+        .map_err(|(_, e)| e)
+}
+
+/// 将 `mode="worktree"` 子代理分支合并回主工作区当前分支（自动检查主区干净、遇冲突中止并回报文件清单）。
+#[tauri::command]
+fn subagent_worktree_merge(
+    app: tauri::AppHandle,
+    subagent_id: String,
+    commit_message: Option<String>,
+    cleanup_after_merge: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    runtime::subagent::global_subagent_manager()
+        .merge_worktree(
+            Some(&app),
+            None,
+            &subagent_id,
+            commit_message.as_deref(),
+            cleanup_after_merge.unwrap_or(false),
+        )
+        .map_err(|(_, e)| e)
+}
+
+/// 清理 `mode="worktree"` 子代理工作树与分支。
+#[tauri::command]
+fn subagent_worktree_cleanup(
+    app: tauri::AppHandle,
+    subagent_id: String,
+    force: Option<bool>,
+) -> Result<runtime::worktree::WorktreeCleanupResult, String> {
+    runtime::subagent::global_subagent_manager()
+        .cleanup_worktree(Some(&app), None, &subagent_id, force.unwrap_or(false))
+        .map_err(|(_, e)| e)
+}
+
 // --- 模型与思考级别控制 (带 sessionId) ---
 
 #[tauri::command]
@@ -1237,6 +1278,7 @@ pub fn run() {
             set_parent_auto_wake, resume_parent_auto_wake, get_parent_wakeup_state,
             stop_all_subagents, list_subagents, read_subagent_detail,
             send_subagent_user_message, stop_subagent_cmd,
+            subagent_worktree_diff, subagent_worktree_merge, subagent_worktree_cleanup,
             runtime::write_lease::list_write_leases,
             set_session_bridge_enabled,
             bridge::config::read_bridge_config, bridge::config::write_bridge_config,

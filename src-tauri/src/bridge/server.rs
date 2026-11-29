@@ -184,7 +184,7 @@ async fn handle_connection(
             AccessMode::ReadOnly => "read_only",
             AccessMode::ReadWrite => "read_write",
         };
-        let allow_execute = crate::bridge::config::load_bridge_config().allow_execute;
+        let cfg = crate::bridge::config::load_bridge_config();
         write_json_response(
             &mut stream,
             200,
@@ -192,7 +192,8 @@ async fn handle_connection(
                 "accessMode": access_str,
                 "confineToCwd": binding.confine_to_cwd,
                 "bridgeEnabled": binding.bridge_enabled,
-                "allowExecute": allow_execute,
+                "allowExecute": cfg.allow_execute,
+                "allowAgentWorktreeMerge": cfg.allow_agent_worktree_merge,
                 "readonlyAllowTools": ["read", "grep", "find", "ls"],
             }),
         )
