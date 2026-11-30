@@ -3,6 +3,9 @@ name = "pi-kitsune-desktop"
 version = "0.3.5"
 description = "Desktop GUI for pi coding agent"
 edition = "2021"
+# 新增 kitsune-mcp-bridge bin 后 `cargo run` 失去唯一目标, 这里固定 dev/build 默认跑桌面壳
+# (否则 tauri dev 直接报 "could not determine which binary to run")
+default-run = "pi-kitsune-desktop"
 
 [lib]
 name = "pi_kitsune_desktop_lib"
