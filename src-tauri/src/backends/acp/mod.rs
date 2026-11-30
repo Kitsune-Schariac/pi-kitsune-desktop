@@ -573,6 +573,23 @@ impl AcpBackend {
         backend.initial_plan = initial_plan;
         let meta_model = parsed_cfg.current_model_id.clone();
         let meta_mode = parsed_cfg.current_mode_id.clone();
+        if !parsed_cfg.models.is_empty() {
+            let thought_levels = parsed_cfg.effective_thought_levels();
+            let current_thought = parsed_cfg.current_thought_level.clone();
+            let catalog_opts = parsed_cfg
+                .models
+                .iter()
+                .map(|m| crate::backends::catalog::AgentModelOption {
+                    id: m.value.clone(),
+                    name: m.name.clone(),
+                    provider: Some("agy".into()),
+                    thinking_levels: thought_levels.clone(),
+                    default_thinking: current_thought.clone(),
+                    is_default: meta_model.as_deref() == Some(m.value.as_str()),
+                })
+                .collect();
+            crate::backends::catalog::record_live_models(spec.kind, catalog_opts);
+        }
         *backend.config.lock().await = parsed_cfg;
 
         backend.sink.emit(UnifiedEvent::SessionMeta {

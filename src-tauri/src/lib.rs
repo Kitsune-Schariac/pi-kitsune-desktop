@@ -1271,6 +1271,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             backends::list_available_agents,
+            backends::catalog::list_agent_models,
             agents_config::read_agents_config, agents_config::write_agents_config,
             start_session, send_prompt, abort_session, stop_session,
             send_steer, send_follow_up,

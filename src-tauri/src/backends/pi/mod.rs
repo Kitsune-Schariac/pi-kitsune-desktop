@@ -471,10 +471,53 @@ impl PiBackend {
     }
 
     pub async fn get_available_models(&mut self) -> Result<serde_json::Value, String> {
-        Self::extract_data(
+        let data = Self::extract_data(
             self.send_request(serde_json::json!({ "type": "get_available_models" }))
                 .await?,
-        )
+        )?;
+        if let Some(arr) = data.get("models").and_then(|v| v.as_array()) {
+            let opts: Vec<crate::backends::catalog::AgentModelOption> = arr
+                .iter()
+                .filter_map(|m| {
+                    let id = m.get("id").and_then(|v| v.as_str())?.trim();
+                    if id.is_empty() {
+                        return None;
+                    }
+                    let name = m
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(id);
+                    let provider = m
+                        .get("provider")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let reasoning = m.get("reasoning").and_then(|v| v.as_bool()).unwrap_or(true);
+                    Some(crate::backends::catalog::AgentModelOption {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                        provider,
+                        thinking_levels: if reasoning {
+                            vec!["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+                                .into_iter()
+                                .map(str::to_string)
+                                .collect()
+                        } else {
+                            vec!["off".into()]
+                        },
+                        default_thinking: None,
+                        is_default: false,
+                    })
+                })
+                .collect();
+            if !opts.is_empty() {
+                crate::backends::catalog::record_live_models(AgentKind::Pi, opts);
+            }
+        }
+        Ok(data)
     }
 
     pub async fn set_model(

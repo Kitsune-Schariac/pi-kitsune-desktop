@@ -6,6 +6,7 @@
 //! - 采用 `enum AgentRuntime` 静态分发: 零额外 crate 依赖、零装箱开销、编译期穷尽校验。
 
 pub mod acp;
+pub mod catalog;
 pub mod claude;
 pub mod codex;
 pub mod pi;

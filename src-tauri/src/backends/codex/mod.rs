@@ -661,6 +661,21 @@ impl CodexBackend {
         {
             if let Some(res) = resp.get("result") {
                 backend.models_catalog = protocol::parse_model_list(res);
+                if !backend.models_catalog.is_empty() {
+                    let catalog_opts = backend
+                        .models_catalog
+                        .iter()
+                        .map(|m| crate::backends::catalog::AgentModelOption {
+                            id: m.id.clone(),
+                            name: m.name.clone(),
+                            provider: Some("openai".into()),
+                            thinking_levels: m.supported_efforts.clone(),
+                            default_thinking: m.default_effort.clone(),
+                            is_default: m.is_default,
+                        })
+                        .collect();
+                    crate::backends::catalog::record_live_models(AgentKind::Codex, catalog_opts);
+                }
             }
         }
 

@@ -82,6 +82,30 @@ fn default_claude_models() -> Vec<ClaudeModelEntry> {
     ]
 }
 
+fn to_catalog_options(entries: &[ClaudeModelEntry]) -> Vec<crate::backends::catalog::AgentModelOption> {
+    entries
+        .iter()
+        .map(|m| crate::backends::catalog::AgentModelOption {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            provider: Some("anthropic".into()),
+            thinking_levels: if !m.supported_effort_levels.is_empty() {
+                m.supported_effort_levels.clone()
+            } else if m.supports_effort {
+                CLAUDE_EFFORT_LEVELS.iter().map(|s| (*s).into()).collect()
+            } else {
+                vec!["off".into()]
+            },
+            default_thinking: None,
+            is_default: m.id == "default",
+        })
+        .collect()
+}
+
+pub(crate) fn default_claude_models_for_catalog() -> Vec<crate::backends::catalog::AgentModelOption> {
+    to_catalog_options(&default_claude_models())
+}
+
 fn extract_control_response_body(frame: &Value) -> Result<&Value, String> {
     let resp = frame.get("response").unwrap_or(frame);
     if resp.get("subtype").and_then(|v| v.as_str()) == Some("error") {
@@ -633,6 +657,10 @@ impl ClaudeBackend {
             if let Ok(body) = extract_control_response_body(&frame) {
                 let parsed = parse_initialize_models(body);
                 if !parsed.is_empty() {
+                    crate::backends::catalog::record_live_models(
+                        AgentKind::Claude,
+                        to_catalog_options(&parsed),
+                    );
                     self.models_catalog = parsed;
                 }
                 if let Some(pm) = body.get("current_permission_mode").and_then(|v| v.as_str()) {
