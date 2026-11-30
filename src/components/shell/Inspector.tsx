@@ -41,18 +41,31 @@ export function Inspector() {
     [callsById],
   );
 
-  // 概览页签的选中步骤: 选中 id 在当前会话 entries 里找不到 (切会话 / 历史刷新丢条目) 时回落概览遥测
+  // 概览页签的选中步骤: 支持单聊会话与当前群聊成员的隐藏会话下钻
   const selectedStepId = useUiStore((s) => s.selectedStepId);
-  const entries = useSessionStore((s) =>
-    s.activeSessionId ? s.sessions[s.activeSessionId]?.entries : undefined,
+  const activeRoom = useRoomsStore((s) =>
+    s.activeRoomId ? s.metaById[s.activeRoomId] ?? null : null,
   );
-  const selectedEntry = useMemo(
-    () =>
-      selectedStepId && entries
-        ? entries.find((e) => e.id === selectedStepId && e.kind === "tool") ?? null
-        : null,
-    [selectedStepId, entries],
-  );
+  const allSessions = useSessionStore((s) => s.sessions);
+  const selectedEntry = useMemo(() => {
+    if (!selectedStepId) return null;
+    if (activeRoom) {
+      for (const m of activeRoom.members) {
+        const found = allSessions[m.workerSessionId]?.entries.find(
+          (e) => e.id === selectedStepId && e.kind === "tool",
+        );
+        if (found) return found;
+      }
+    }
+    if (activeSessionId) {
+      return (
+        allSessions[activeSessionId]?.entries.find(
+          (e) => e.id === selectedStepId && e.kind === "tool",
+        ) ?? null
+      );
+    }
+    return null;
+  }, [selectedStepId, activeRoom, activeSessionId, allSessions]);
   const gitStatus = useGitStore((s) => (cwd ? s.statusByCwd[cwd] ?? null : null));
   const gitReady = gitStatus !== null;
   const gitIsRepo = gitStatus?.is_repo ?? false;

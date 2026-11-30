@@ -2,6 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import { listen } from "@tauri-apps/api/event";
 import App from "./App";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { useSessionStore } from "./store/session";
 import { useBridgeStore } from "./store/bridge";
 import { useRoomsStore } from "./store/rooms";
@@ -65,6 +66,8 @@ listen<{ leases: WriteLeaseSnapshot[] }>("write_lease_changed", (e) => {
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    <App />
+    <ErrorBoundary>
+      <App />
+    </ErrorBoundary>
   </React.StrictMode>,
 );

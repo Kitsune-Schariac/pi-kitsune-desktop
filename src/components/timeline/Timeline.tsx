@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown } from "lucide-react";
-import { useSessionStore } from "../../store/session";
+import { useSessionStore, type ChatEntry } from "../../store/session";
 import { useAgentsStore } from "../../store/agents";
 import { useBridgeStore } from "../../store/bridge";
 import { useUiStore } from "../../store/ui";
@@ -17,10 +17,12 @@ import { BridgeCallCard } from "../bridge/BridgeCallCard";
  * 「在会话中定位」订阅 ui.locateStepSeq: 目标步骤行滚到视口中央并闪烁。
  * 「回到最新」按钮: 上滑离开底部时浮在输入卡上方居中, 点击恢复跟随; 期间有新条目时带一个小点。
  */
+const EMPTY_ENTRIES: ChatEntry[] = [];
+
 export function Timeline({ inputBarH = 0 }: { inputBarH?: number }) {
   const entries = useSessionStore((s) => {
     const a = s.activeSessionId ? s.sessions[s.activeSessionId] : null;
-    return a?.entries ?? [];
+    return a?.entries ?? EMPTY_ENTRIES;
   });
   const isStreaming = useSessionStore((s) => {
     const a = s.activeSessionId ? s.sessions[s.activeSessionId] : null;

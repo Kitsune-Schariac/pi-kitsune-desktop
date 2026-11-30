@@ -14,6 +14,10 @@ import type {
 } from "../lib/room";
 import { useSessionStore } from "./session";
 
+/** 稳定的空引用常量：Zustand v5 (React 19 useSyncExternalStore) 严禁 selector 内返回新字面量 `[]`/`{}` */
+export const EMPTY_ROOM_RECORDS: TranscriptRecord[] = [];
+export const EMPTY_ROOM_LIVE: Record<string, MemberTurnLiveState> = {};
+
 interface RoomsStore {
   rooms: RoomSummary[];
   loaded: boolean;
@@ -174,6 +178,9 @@ export const useRoomsStore = create<RoomsStore>((set, get) => ({
       set((state) => ({
         metaById: { ...state.metaById, [roomId]: data.meta },
         recordsById: { ...state.recordsById, [roomId]: data.records ?? [] },
+        liveByRoom: state.liveByRoom[roomId]
+          ? state.liveByRoom
+          : { ...state.liveByRoom, [roomId]: {} },
         loadingRoomId: state.loadingRoomId === roomId ? null : state.loadingRoomId,
       }));
     } catch (e) {
@@ -204,6 +211,7 @@ export const useRoomsStore = create<RoomsStore>((set, get) => ({
     set((state) => ({
       metaById: { ...state.metaById, [meta.roomId]: meta },
       recordsById: { ...state.recordsById, [meta.roomId]: [] },
+      liveByRoom: { ...state.liveByRoom, [meta.roomId]: {} },
       activeRoomId: meta.roomId,
       rooms: [
         {

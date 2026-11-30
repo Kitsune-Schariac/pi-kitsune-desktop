@@ -15,7 +15,7 @@ import {
 import { formatBridgeCost, formatBridgeDuration, formatBridgeTokens } from "../../lib/bridge";
 import type { MemberTurnLiveState, RelaySuggestion, RoomMeta, TranscriptRecord } from "../../lib/room";
 import { useBridgeStore } from "../../store/bridge";
-import { useRoomsStore } from "../../store/rooms";
+import { EMPTY_ROOM_LIVE, EMPTY_ROOM_RECORDS, useRoomsStore } from "../../store/rooms";
 import { useSessionStore, type ChatEntry } from "../../store/session";
 import { AgentBadge } from "../AgentBadge";
 import { DelegatedInteractionInline } from "../bridge/DelegatedInteractionInline";
@@ -24,8 +24,8 @@ import { StepGroup } from "../timeline/StepGroup";
 import { Button, CopyButton } from "../ui";
 
 export function RoomTimeline({ meta, inputBarH = 0 }: { meta: RoomMeta; inputBarH?: number }) {
-  const records = useRoomsStore((s) => s.recordsById[meta.roomId] ?? []);
-  const liveMap = useRoomsStore((s) => s.liveByRoom[meta.roomId] ?? {});
+  const records = useRoomsStore((s) => s.recordsById[meta.roomId] ?? EMPTY_ROOM_RECORDS);
+  const liveMap = useRoomsStore((s) => s.liveByRoom[meta.roomId] ?? EMPTY_ROOM_LIVE);
   const relay = useRoomsStore((s) => s.relayByRoom[meta.roomId] ?? null);
   const confirmRelay = useRoomsStore((s) => s.confirmRelay);
   const dismissRelay = useRoomsStore((s) => s.dismissRelay);

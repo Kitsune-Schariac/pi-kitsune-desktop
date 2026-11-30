@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Lock, Send, Square, Users, X } from "lucide-react";
 import { describeDefaultRoomRoute, type RoomMeta } from "../../lib/room";
-import { useRoomsStore } from "../../store/rooms";
+import { EMPTY_ROOM_LIVE, useRoomsStore } from "../../store/rooms";
 import { AgentBadge } from "../AgentBadge";
 
 interface MentionTarget {
@@ -30,7 +30,7 @@ export function RoomInputBar({
 
   const sendMessage = useRoomsStore((s) => s.sendMessage);
   const stopAll = useRoomsStore((s) => s.stopAll);
-  const liveMap = useRoomsStore((s) => s.liveByRoom[meta.roomId] ?? {});
+  const liveMap = useRoomsStore((s) => s.liveByRoom[meta.roomId] ?? EMPTY_ROOM_LIVE);
   const runningCount = Object.values(liveMap).filter((x) => x.state === "running").length;
 
   useEffect(() => {
