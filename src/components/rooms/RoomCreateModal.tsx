@@ -1,21 +1,37 @@
-// 新建多 Agent 群聊模态框: 选择工作目录、房间标题、添加 >=2 名成员（支持同后端不同模型/别名/人设）、路由与接力偏好。
+// 新建多 Agent 群聊模态框: 选择工作目录、房间标题、卡片式配置 >=2 名成员（后端、代号、模型、思考深度、权限模式、人设）及路由与接力偏好。
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { FolderOpen, Plus, Trash2, Users, X } from "lucide-react";
-import { AGENT_META, type AgentKind } from "../../lib/agent";
+import { AGENT_META, PERMISSION_MODE_LABELS, type AgentKind } from "../../lib/agent";
 import type { CreateRoomMemberInput, RoomRoutingMode } from "../../lib/room";
+import {
+  THINKING_LEVEL_LABELS,
+  resolveThinkingLevels,
+  useAgentModelsStore,
+} from "../../store/agentModels";
 import { useAgentsStore } from "../../store/agents";
 import { useRoomsStore } from "../../store/rooms";
 import { useSessionStore } from "../../store/session";
 import { AgentBadge } from "../AgentBadge";
 import { Button, Input, Segmented, Select, Switch } from "../ui";
+import { AgentModelPicker } from "./AgentModelPicker";
 
 interface MemberDraft {
   key: string;
   agentKind: AgentKind;
   alias: string;
-  model: string;
+  aliasCustomized: boolean;
+  provider: string | null;
+  model: string | null;
+  thinkingLevel: string | null;
+  permissionMode: string | null;
   persona: string;
+}
+
+function defaultAliasForKind(kind: AgentKind, existing: MemberDraft[], skipKey?: string): string {
+  const base = AGENT_META[kind].label;
+  const sameCount = existing.filter((m) => m.key !== skipKey && m.agentKind === kind).length;
+  return sameCount === 0 ? base : `${base}-${sameCount + 1}`;
 }
 
 export function RoomCreateModal({
@@ -28,6 +44,8 @@ export function RoomCreateModal({
   const agents = useAgentsStore((s) => s.agents);
   const available = agents.filter((a) => a.available);
   const createRoom = useRoomsStore((s) => s.createRoom);
+  const catalogByKind = useAgentModelsStore((s) => s.catalogByKind);
+  const loadCatalog = useAgentModelsStore((s) => s.loadCatalog);
 
   const [cwd, setCwd] = useState(defaultCwd);
   const [title, setTitle] = useState("");
@@ -45,22 +63,41 @@ export function RoomCreateModal({
         key: crypto.randomUUID(),
         agentKind: first,
         alias: AGENT_META[first].label,
-        model: "",
+        aliasCustomized: false,
+        provider: null,
+        model: null,
+        thinkingLevel: null,
+        permissionMode: null,
         persona: "主架构师与方案统筹",
       },
       {
         key: crypto.randomUUID(),
         agentKind: second,
         alias: first === second ? `${AGENT_META[second].label}-2` : AGENT_META[second].label,
-        model: "",
+        aliasCustomized: false,
+        provider: null,
+        model: null,
+        thinkingLevel: null,
+        permissionMode: null,
         persona: "严格代码审查与边界核查",
       },
     ];
   });
 
+  // 预加载当前成员用到的各后端模型目录
+  useEffect(() => {
+    const kinds = new Set(members.map((m) => m.agentKind));
+    for (const k of kinds) {
+      void loadCatalog(k, false);
+    }
+  }, [members, loadCatalog]);
+
+  // Esc 关弹窗：若内部下拉浮层打开则让位于浮层自身收起
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key !== "Escape") return;
+      if (document.querySelector("[data-model-picker-menu], [role='listbox']")) return;
+      onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -77,20 +114,63 @@ export function RoomCreateModal({
 
   const addMember = () => {
     const nextKind = available[members.length % Math.max(1, available.length)]?.kind ?? "pi";
-    const countSame = members.filter((m) => m.agentKind === nextKind).length;
     setMembers((prev) => [
       ...prev,
       {
         key: crypto.randomUUID(),
         agentKind: nextKind,
-        alias:
-          countSame === 0
-            ? AGENT_META[nextKind].label
-            : `${AGENT_META[nextKind].label}-${countSame + 1}`,
-        model: "",
+        alias: defaultAliasForKind(nextKind, prev),
+        aliasCustomized: false,
+        provider: null,
+        model: null,
+        thinkingLevel: null,
+        permissionMode: null,
         persona: "",
       },
     ]);
+  };
+
+  const handleKindChange = (memberKey: string, nextKind: AgentKind) => {
+    void loadCatalog(nextKind, false);
+    setMembers((prev) =>
+      prev.map((x) => {
+        if (x.key !== memberKey) return x;
+        return {
+          ...x,
+          agentKind: nextKind,
+          alias: x.aliasCustomized ? x.alias : defaultAliasForKind(nextKind, prev, x.key),
+          provider: null,
+          model: null,
+          thinkingLevel: null,
+          permissionMode: null,
+        };
+      }),
+    );
+  };
+
+  const handleModelChange = (
+    memberKey: string,
+    agentKind: AgentKind,
+    next: { provider: string | null; model: string | null },
+  ) => {
+    const allowed = resolveThinkingLevels(
+      agentKind,
+      catalogByKind[agentKind],
+      next.provider,
+      next.model,
+    );
+    setMembers((prev) =>
+      prev.map((x) => {
+        if (x.key !== memberKey) return x;
+        const keepThinking = x.thinkingLevel && allowed.includes(x.thinkingLevel);
+        return {
+          ...x,
+          provider: next.provider,
+          model: next.model,
+          thinkingLevel: keepThinking ? x.thinkingLevel : null,
+        };
+      }),
+    );
   };
 
   const handleSubmit = async () => {
@@ -108,7 +188,10 @@ export function RoomCreateModal({
       const payload: CreateRoomMemberInput[] = members.map((m) => ({
         agentKind: m.agentKind,
         alias: m.alias.trim() || AGENT_META[m.agentKind].label,
-        model: m.model.trim() || null,
+        provider: m.provider?.trim() || null,
+        model: m.model?.trim() || null,
+        thinkingLevel: m.thinkingLevel?.trim() || null,
+        permissionMode: m.permissionMode?.trim() || null,
         persona: m.persona.trim(),
       }));
       await createRoom(title.trim(), cwd.trim(), payload, {
@@ -116,7 +199,6 @@ export function RoomCreateModal({
         autoRelay,
         maxHops,
       });
-      // 切进群聊视图时无需启动任何成员进程（严格懒启动）
       useSessionStore.getState().notify("多 Agent 群聊已创建（成员按需懒启动）", "info");
       onClose();
     } catch (e) {
@@ -138,7 +220,7 @@ export function RoomCreateModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="flex max-h-[86vh] w-[620px] max-w-full flex-col overflow-hidden rounded-xl border border-edge bg-popover shadow-lg view-in-soft">
+      <div className="flex max-h-[88vh] w-[700px] max-w-[94vw] flex-col overflow-hidden rounded-xl border border-edge bg-popover shadow-lg view-in-soft">
         <div className="bar justify-between pl-5 pr-3">
           <div className="flex items-center gap-2 text-lead font-semibold text-fg">
             <Users className="h-4 w-4 text-accent" />
@@ -186,11 +268,11 @@ export function RoomCreateModal({
             </div>
           </div>
 
-          {/* 成员列表 */}
+          {/* 成员卡片列表 */}
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-label font-medium text-fg-2">
-                群成员 ({members.length}) · 支持同后端不同模型与人设
+                群成员 ({members.length}) · 支持同后端不同模型、思考深度与人设
               </span>
               <Button size="sm" onClick={addMember} disabled={members.length >= 6}>
                 <Plus className="h-3 w-3" />
@@ -198,71 +280,144 @@ export function RoomCreateModal({
               </Button>
             </div>
 
-            <div className="space-y-2">
-              {members.map((m, idx) => (
-                <div
-                  key={m.key}
-                  className="grid grid-cols-1 gap-2 rounded-lg border border-edge bg-card p-3 sm:grid-cols-[136px_1fr_1fr_auto]"
-                >
-                  <div className="flex items-center gap-2">
-                    <AgentBadge kind={m.agentKind} size="sm" />
-                    <Select
-                      value={m.agentKind}
-                      onChange={(val) =>
-                        setMembers((prev) =>
-                          prev.map((x) =>
-                            x.key === m.key ? { ...x, agentKind: val as AgentKind } : x,
-                          ),
-                        )
-                      }
-                      options={agentOptions}
-                      className="min-w-0 flex-1"
-                    />
+            <div className="space-y-3">
+              {members.map((m, idx) => {
+                const catalog = catalogByKind[m.agentKind];
+                const thinkingLevels = resolveThinkingLevels(
+                  m.agentKind,
+                  catalog,
+                  m.provider,
+                  m.model,
+                );
+                const permModes =
+                  catalog?.permissionModes ??
+                  agents.find((a) => a.kind === m.agentKind)?.capabilities.permissionModes ??
+                  [];
+
+                return (
+                  <div
+                    key={m.key}
+                    className="space-y-2 rounded-lg border border-edge bg-card p-3"
+                  >
+                    {/* 第一行：序号 + Agent 后端 + 成员代号 + 删除 */}
+                    <div className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
+                      <span className="shrink-0 font-mono text-meta text-fg-4">#{idx + 1}</span>
+                      <AgentBadge kind={m.agentKind} size="sm" />
+                      <Select
+                        density="sm"
+                        value={m.agentKind}
+                        onChange={(val) => handleKindChange(m.key, val as AgentKind)}
+                        options={agentOptions}
+                        className="w-36 shrink-0"
+                        ariaLabel="选择 Agent 后端"
+                      />
+                      <Input
+                        density="sm"
+                        value={m.alias}
+                        onChange={(e) =>
+                          setMembers((prev) =>
+                            prev.map((x) =>
+                              x.key === m.key
+                                ? { ...x, alias: e.target.value, aliasCustomized: true }
+                                : x,
+                            ),
+                          )
+                        }
+                        placeholder={`成员代号（如 ${AGENT_META[m.agentKind].badge}）`}
+                        className="min-w-[120px] flex-1"
+                        aria-label="成员代号"
+                      />
+                      <button
+                        type="button"
+                        disabled={members.length <= 2}
+                        onClick={() => setMembers((prev) => prev.filter((x) => x.key !== m.key))}
+                        className="grid h-7 w-7 shrink-0 place-items-center rounded-md text-fg-4 transition-colors duration-fast ease-out hover:bg-hover hover:text-err disabled:opacity-30"
+                        title="移除成员"
+                        aria-label="移除成员"
+                      >
+                        <Trash2 className="h-[14px] w-[14px]" />
+                      </button>
+                    </div>
+
+                    {/* 第二行：模型选择器 + 思考深度 + 权限模式 */}
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_auto]">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="w-8 shrink-0 text-meta text-fg-4">模型</span>
+                        <AgentModelPicker
+                          agentKind={m.agentKind}
+                          provider={m.provider}
+                          model={m.model}
+                          onChange={(next) => handleModelChange(m.key, m.agentKind, next)}
+                          className="min-w-0 flex-1"
+                        />
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Select
+                          density="sm"
+                          value={m.thinkingLevel ?? ""}
+                          onChange={(val) =>
+                            setMembers((prev) =>
+                              prev.map((x) =>
+                                x.key === m.key ? { ...x, thinkingLevel: val || null } : x,
+                              ),
+                            )
+                          }
+                          options={[
+                            { value: "", label: "思考：默认" },
+                            ...thinkingLevels.map((lv) => ({
+                              value: lv,
+                              label: THINKING_LEVEL_LABELS[lv] ?? lv,
+                            })),
+                          ]}
+                          className="w-32"
+                          ariaLabel="思考深度"
+                        />
+                        {permModes.length > 0 && (
+                          <Select
+                            density="sm"
+                            value={m.permissionMode ?? ""}
+                            onChange={(val) =>
+                              setMembers((prev) =>
+                                prev.map((x) =>
+                                  x.key === m.key ? { ...x, permissionMode: val || null } : x,
+                                ),
+                              )
+                            }
+                            options={[
+                              { value: "", label: "权限：默认" },
+                              ...permModes.map((pm) => ({
+                                value: pm,
+                                label: PERMISSION_MODE_LABELS[pm] ?? pm,
+                              })),
+                            ]}
+                            className="w-32"
+                            ariaLabel="权限模式"
+                          />
+                        )}
+                      </div>
+                    </div>
+
+                    {/* 第三行：角色人设 */}
+                    <div className="flex items-center gap-2">
+                      <span className="w-8 shrink-0 text-meta text-fg-4">人设</span>
+                      <Input
+                        density="sm"
+                        value={m.persona}
+                        onChange={(e) =>
+                          setMembers((prev) =>
+                            prev.map((x) =>
+                              x.key === m.key ? { ...x, persona: e.target.value } : x,
+                            ),
+                          )
+                        }
+                        placeholder="角色人设与分工职责（可选，例如：主架构师与方案统筹）"
+                        className="min-w-0 flex-1"
+                        aria-label="角色人设"
+                      />
+                    </div>
                   </div>
-                  <Input
-                    density="sm"
-                    value={m.alias}
-                    onChange={(e) =>
-                      setMembers((prev) =>
-                        prev.map((x) => (x.key === m.key ? { ...x, alias: e.target.value } : x)),
-                      )
-                    }
-                    placeholder={`成员代号 #${idx + 1}`}
-                  />
-                  <Input
-                    density="sm"
-                    value={m.persona}
-                    onChange={(e) =>
-                      setMembers((prev) =>
-                        prev.map((x) => (x.key === m.key ? { ...x, persona: e.target.value } : x)),
-                      )
-                    }
-                    placeholder="角色人设（可选）"
-                  />
-                  <div className="flex items-center gap-2">
-                    <Input
-                      density="sm"
-                      value={m.model}
-                      onChange={(e) =>
-                        setMembers((prev) =>
-                          prev.map((x) => (x.key === m.key ? { ...x, model: e.target.value } : x)),
-                        )
-                      }
-                      placeholder="指定模型（可选）"
-                      className="w-28"
-                    />
-                    <button
-                      type="button"
-                      disabled={members.length <= 2}
-                      onClick={() => setMembers((prev) => prev.filter((x) => x.key !== m.key))}
-                      className="grid h-7 w-7 shrink-0 place-items-center rounded-md text-fg-4 transition-colors duration-fast ease-out hover:bg-hover hover:text-err disabled:opacity-30"
-                      title="移除成员"
-                    >
-                      <Trash2 className="h-[14px] w-[14px]" />
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
 

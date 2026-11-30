@@ -185,7 +185,9 @@ async fn ensure_member_runtime(
     let spawn_once = |resume_path: Option<String>, resume_id: Option<String>| {
         let sink = pool.event_hub.sink(sid.clone());
         let cwd = cwd.to_string();
+        let provider = member.provider.clone();
         let model = member.model.clone();
+        let thinking = member.thinking_level.clone();
         let pmode = member.permission_mode.clone();
         let cfg = cfg.clone();
         let tok = instance_token.clone();
@@ -205,7 +207,7 @@ async fn ensure_member_runtime(
                     let mut pi = PiBackend::spawn(
                         sink,
                         cwd,
-                        None,
+                        provider,
                         model,
                         cfg.pi_path.clone(),
                         opts,
@@ -215,6 +217,11 @@ async fn ensure_member_runtime(
                         if pi.switch_session(p.clone()).await? {
                             let _ = pi.stop().await;
                             return Err("Pi 切换历史会话被取消".into());
+                        }
+                    }
+                    if let Some(ref lv) = thinking {
+                        if !lv.trim().is_empty() {
+                            let _ = pi.set_thinking_level(lv.clone()).await;
                         }
                     }
                     let state = pi.get_state().await.ok();
@@ -239,6 +246,11 @@ async fn ensure_member_runtime(
                         opts,
                     )
                     .await?;
+                    if let Some(ref lv) = thinking {
+                        if !lv.trim().is_empty() {
+                            let _ = claude.set_thinking_level(lv.clone()).await;
+                        }
+                    }
                     let state = claude.get_state().await.ok();
                     let rid = state
                         .as_ref()
@@ -256,7 +268,7 @@ async fn ensure_member_runtime(
                 }
                 AgentKind::Codex => {
                     let mode = pmode.unwrap_or_else(|| cfg.codex_default_permission_mode.clone());
-                    let codex = CodexBackend::spawn(
+                    let mut codex = CodexBackend::spawn(
                         sink,
                         cwd,
                         model,
@@ -267,6 +279,11 @@ async fn ensure_member_runtime(
                         None,
                     )
                     .await?;
+                    if let Some(ref lv) = thinking {
+                        if !lv.trim().is_empty() {
+                            let _ = codex.set_thinking_level(lv.clone()).await;
+                        }
+                    }
                     let tid = codex.thread_id().to_string();
                     let sp = codex.session_path().await.or(resume_path);
                     Ok((AgentRuntime::Codex(codex), Some(tid.clone()), Some(tid), sp))
@@ -283,6 +300,18 @@ async fn ensure_member_runtime(
                     if let Some(ref m) = model {
                         if !m.trim().is_empty() {
                             let _ = acp.set_model(String::new(), m.clone()).await;
+                        }
+                    }
+                    if let Some(ref lv) = thinking {
+                        if !lv.trim().is_empty() {
+                            let _ = acp.set_thinking_level(lv.clone()).await;
+                        }
+                    }
+                    if !initial_readonly {
+                        if let Some(ref pm) = pmode {
+                            if !pm.trim().is_empty() {
+                                let _ = acp.set_permission_mode(pm.clone()).await;
+                            }
                         }
                     }
                     let rid = Some(acp.acp_session_id().to_string());
@@ -1149,6 +1178,7 @@ pub async fn create_room(
             member_id,
             agent_kind: m.agent_kind,
             alias,
+            provider: m.provider.filter(|s| !s.trim().is_empty()),
             model: m.model.filter(|s| !s.trim().is_empty()),
             thinking_level: m.thinking_level.filter(|s| !s.trim().is_empty()),
             permission_mode: m.permission_mode.filter(|s| !s.trim().is_empty()),
@@ -1197,12 +1227,14 @@ pub fn get_room_detail(room_id: String) -> Result<serde_json::Value, String> {
 #[tauri::command]
 pub async fn update_room_meta(
     app: AppHandle,
+    state: tauri::State<'_, crate::SharedRuntime>,
     room_id: String,
     title: Option<String>,
     routing: Option<RoomRoutingConfig>,
     members: Option<Vec<RoomMember>>,
 ) -> Result<RoomMeta, String> {
     let mut meta = store::load_room_meta(&room_id)?;
+    let prev_members = meta.members.clone();
     if let Some(t) = title {
         if !t.trim().is_empty() {
             meta.title = t.trim().to_string();
@@ -1226,6 +1258,75 @@ pub async fn update_room_meta(
             "meta": meta,
         }),
     );
+
+    // 异步热同步已运行成员的模型 / 思考深度 / 权限模式，并回收已移出或切后端的成员槽位（严禁跨 .await 持池锁）
+    let pool = Arc::clone(state.inner());
+    let next_members = meta.members.clone();
+    tauri::async_runtime::spawn(async move {
+        // 1. 停止已移出或切换了 agent_kind 的成员进程
+        for old in &prev_members {
+            let cur = next_members.iter().find(|m| m.member_id == old.member_id);
+            let removed_or_switched = match cur {
+                None => true,
+                Some(m) => m.agent_kind != old.agent_kind,
+            };
+            if removed_or_switched {
+                if let Some(slot) = pool.remove_slot(&old.worker_session_id) {
+                    let mut rt = slot.runtime.lock().await;
+                    let _ = rt.stop().await;
+                }
+            }
+        }
+
+        // 2. 对仍在池中运行的成员热生效 model / thinking_level / permission_mode 变更
+        for cur in &next_members {
+            let Some(old) = prev_members.iter().find(|m| m.member_id == cur.member_id) else {
+                continue;
+            };
+            if old.agent_kind != cur.agent_kind {
+                continue;
+            }
+            let model_changed = old.provider != cur.provider || old.model != cur.model;
+            let thinking_changed = old.thinking_level != cur.thinking_level;
+            let perm_changed = old.permission_mode != cur.permission_mode;
+            if !model_changed && !thinking_changed && !perm_changed {
+                continue;
+            }
+            let Some(slot) = pool.get_slot(&cur.worker_session_id) else {
+                continue;
+            };
+            let mut rt = slot.runtime.lock().await;
+            if model_changed {
+                if let Some(ref model_id) = cur.model {
+                    if !model_id.trim().is_empty() {
+                        let prov = cur.provider.clone().unwrap_or_default();
+                        if let Err(e) = rt.set_model(prov, model_id.clone()).await {
+                            eprintln!("[rooms] 成员 {} 热切模型失败: {e}", cur.alias);
+                        }
+                    }
+                }
+            }
+            if thinking_changed {
+                if let Some(ref lv) = cur.thinking_level {
+                    if !lv.trim().is_empty() {
+                        if let Err(e) = rt.set_thinking_level(lv.clone()).await {
+                            eprintln!("[rooms] 成员 {} 热切思考深度失败: {e}", cur.alias);
+                        }
+                    }
+                }
+            }
+            if perm_changed {
+                if let Some(ref pm) = cur.permission_mode {
+                    if !pm.trim().is_empty() {
+                        if let Err(e) = rt.set_permission_mode(pm.clone()).await {
+                            eprintln!("[rooms] 成员 {} 热切权限模式失败: {e}", cur.alias);
+                        }
+                    }
+                }
+            }
+        }
+    });
+
     Ok(meta)
 }
 

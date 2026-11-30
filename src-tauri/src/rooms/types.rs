@@ -58,6 +58,8 @@ pub struct RoomMember {
     pub agent_kind: AgentKind,
     pub alias: String,
     #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub thinking_level: Option<String>,
@@ -189,6 +191,8 @@ pub struct RoomSummary {
 pub struct CreateRoomMemberInput {
     pub agent_kind: AgentKind,
     pub alias: String,
+    #[serde(default)]
+    pub provider: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]

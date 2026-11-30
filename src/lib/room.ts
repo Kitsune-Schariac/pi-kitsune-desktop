@@ -16,6 +16,7 @@ export interface RoomMember {
   memberId: string;
   agentKind: AgentKind;
   alias: string;
+  provider?: string | null;
   model: string | null;
   thinkingLevel: string | null;
   permissionMode: string | null;
@@ -147,10 +148,20 @@ export type RoomEvent =
 export interface CreateRoomMemberInput {
   agentKind: AgentKind;
   alias: string;
+  provider?: string | null;
   model?: string | null;
   thinkingLevel?: string | null;
   permissionMode?: string | null;
   persona?: string;
+}
+
+/** 格式化群成员模型短标签（用于芯片角标与提示） */
+export function formatShortModelLabel(model?: string | null): string {
+  if (!model) return "";
+  const trimmed = model.trim();
+  if (!trimmed) return "";
+  const seg = trimmed.split("/").pop() ?? trimmed;
+  return seg;
 }
 
 export interface MemberCostBreakdown {
