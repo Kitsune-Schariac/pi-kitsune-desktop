@@ -20,11 +20,13 @@ interface AgentsConfig {
   agyPath: string | null;
   codexPath: string | null;
   claudeDefaultPermissionMode: string;
+  agyDefaultPermissionMode: string;
   codexDefaultPermissionMode: string;
   customAcpAgents: CustomAcpAgent[];
 }
 
 const CLAUDE_MODES = ["auto", "manual", "acceptEdits", "plan", "dontAsk", "bypassPermissions"];
+const AGY_MODES = ["default", "accept-edits", "auto", "turbo", "plan"];
 const CODEX_MODES = ["auto", "manual", "read-only", "full-access"];
 
 const PATH_FIELD: Record<AgentKind, "piPath" | "claudePath" | "agyPath" | "codexPath"> = {
@@ -192,6 +194,28 @@ export function AgentsPanel() {
                       }
                       className="w-full"
                       options={CODEX_MODES.map((m) => ({
+                        value: m,
+                        label: PERMISSION_MODE_LABELS[m] ?? m,
+                      }))}
+                    />
+                  </div>
+                )}
+
+                {agent.kind === "agy" && cfg && (
+                  <div className="space-y-1">
+                    <label className="flex items-center gap-1 text-label text-fg-3">
+                      <Shield className="h-3 w-3 text-fg-4" />
+                      新会话默认权限模式
+                    </label>
+                    <Select
+                      value={cfg.agyDefaultPermissionMode}
+                      onChange={(mode) =>
+                        setCfg((prev) =>
+                          prev ? { ...prev, agyDefaultPermissionMode: mode } : prev,
+                        )
+                      }
+                      className="w-full"
+                      options={AGY_MODES.map((m) => ({
                         value: m,
                         label: PERMISSION_MODE_LABELS[m] ?? m,
                       }))}

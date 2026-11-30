@@ -12,6 +12,10 @@ fn default_claude_permission_mode() -> String {
     "auto".to_string()
 }
 
+fn default_agy_permission_mode() -> String {
+    "auto".to_string()
+}
+
 fn default_codex_permission_mode() -> String {
     "auto".to_string()
 }
@@ -41,6 +45,8 @@ pub struct AgentsConfig {
     pub codex_path: Option<String>,
     #[serde(default = "default_claude_permission_mode")]
     pub claude_default_permission_mode: String,
+    #[serde(default = "default_agy_permission_mode")]
+    pub agy_default_permission_mode: String,
     #[serde(default = "default_codex_permission_mode")]
     pub codex_default_permission_mode: String,
     #[serde(default)]
@@ -55,6 +61,7 @@ impl Default for AgentsConfig {
             agy_path: None,
             codex_path: None,
             claude_default_permission_mode: default_claude_permission_mode(),
+            agy_default_permission_mode: default_agy_permission_mode(),
             codex_default_permission_mode: default_codex_permission_mode(),
             custom_acp_agents: Vec::new(),
         }
@@ -76,6 +83,11 @@ impl AgentsConfig {
             .contains(&self.claude_default_permission_mode.as_str())
         {
             self.claude_default_permission_mode = default_claude_permission_mode();
+        }
+        if !crate::backends::acp::protocol::ACP_PERMISSION_MODES
+            .contains(&self.agy_default_permission_mode.as_str())
+        {
+            self.agy_default_permission_mode = default_agy_permission_mode();
         }
         if !crate::backends::codex::protocol::CODEX_PERMISSION_MODES
             .contains(&self.codex_default_permission_mode.as_str())
@@ -162,6 +174,7 @@ mod tests {
         // 缺文件返回默认
         let def = load_from_path(&path);
         assert_eq!(def.claude_default_permission_mode, "auto");
+        assert_eq!(def.agy_default_permission_mode, "auto");
         assert_eq!(def.codex_default_permission_mode, "auto");
         assert_eq!(def.program_for(crate::backends::AgentKind::Agy), "agy");
         assert_eq!(def.program_for(crate::backends::AgentKind::Codex), "codex");
@@ -175,6 +188,7 @@ mod tests {
                 agy_path: Some(r"C:\tools\agy.exe".into()),
                 codex_path: Some(r"C:\tools\codex.exe".into()),
                 claude_default_permission_mode: "invalid".into(),
+                agy_default_permission_mode: "invalid".into(),
                 codex_default_permission_mode: "invalid".into(),
                 custom_acp_agents: vec![CustomAcpAgent {
                     id: "gemini".into(),
@@ -188,10 +202,22 @@ mod tests {
         .unwrap();
         assert_eq!(saved.pi_path, None);
         assert_eq!(saved.claude_default_permission_mode, "auto");
+        assert_eq!(saved.agy_default_permission_mode, "auto");
         assert_eq!(saved.codex_default_permission_mode, "auto");
 
+        // AGY 合法默认权限模式 `"turbo"` 可正常持久化与重载
+        let saved_turbo = save_to_path(
+            &path,
+            AgentsConfig {
+                agy_default_permission_mode: "turbo".into(),
+                ..saved.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(saved_turbo.agy_default_permission_mode, "turbo");
+
         let reloaded = load_from_path(&path);
-        assert_eq!(reloaded, saved);
+        assert_eq!(reloaded, saved_turbo);
         assert_eq!(
             reloaded.program_for(crate::backends::AgentKind::Agy),
             r"C:\tools\agy.exe"

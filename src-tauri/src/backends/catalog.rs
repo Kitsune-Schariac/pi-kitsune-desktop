@@ -659,7 +659,7 @@ pub async fn list_agent_models(
                 default_model,
                 default_thinking: None,
                 permission_modes: ACP_PERMISSION_MODES.iter().map(|s| (*s).into()).collect(),
-                default_permission_mode: Some("default".into()),
+                default_permission_mode: Some(agents_cfg.agy_default_permission_mode),
                 source: source.into(),
             })
         }

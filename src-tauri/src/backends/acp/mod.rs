@@ -21,7 +21,7 @@ use crate::runtime::event_hub::EventSink;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
@@ -172,6 +172,7 @@ pub struct AcpBackend {
     pending_prompts: Arc<Mutex<HashMap<String, Value>>>,
     stderr_tail: StderrTail,
     id_counter: Arc<AtomicU64>,
+    host_turbo: Arc<AtomicBool>,
 }
 
 fn extract_prompt_usage(result: &Value) -> Option<MessageUsage> {
@@ -255,6 +256,8 @@ impl AcpBackend {
         let sink_for_reader = sink.clone();
         let stdin_for_reader = stdin.clone();
         let auto_allow_bridge_mcp = opts.acp_auto_allow_bridge_mcp;
+        let host_turbo = Arc::new(AtomicBool::new(false));
+        let host_turbo_for_reader = Arc::clone(&host_turbo);
         let kind = spec.kind;
         let kind_label = kind.label().to_string();
 
@@ -305,10 +308,11 @@ impl AcpBackend {
                                     req_key.clone(),
                                     &params,
                                 );
-                                // Stage 1 A1 实测：开启 auto_allow_bridge_mcp 时自动放行 kitsune_bridge MCP 工具，避免刷屏弹窗
-                                if auto_allow_bridge_mcp
-                                    && payload.tool_name.starts_with("mcp_kitsune_bridge_")
-                                {
+                                // 宿主 Turbo 模式放行全部权限请求；非 Turbo 时若开启 auto_allow_bridge_mcp，按真实 toolCall.name 自动放行 kitsune_bridge MCP 工具
+                                let allow_automatically = host_turbo_for_reader.load(Ordering::SeqCst)
+                                    || (auto_allow_bridge_mcp
+                                        && protocol::is_bridge_mcp_permission_request(&params));
+                                if allow_automatically {
                                     let resp = protocol::build_permission_response(
                                         id_val.clone(),
                                         true,
@@ -387,14 +391,18 @@ impl AcpBackend {
                                                 config_for_reader.lock().await.current_mode_id =
                                                     Some(mode_id.to_string());
                                                 if replay_for_reader.lock().await.is_none() {
+                                                    let reported_mode =
+                                                        if host_turbo_for_reader.load(Ordering::SeqCst) {
+                                                            protocol::ACP_TURBO_MODE.to_string()
+                                                        } else {
+                                                            mode_id.to_string()
+                                                        };
                                                     sink_for_reader.emit(
                                                         UnifiedEvent::SessionMeta {
                                                             session_path: None,
                                                             remote_session_id: None,
                                                             model: None,
-                                                            permission_mode: Some(
-                                                                mode_id.to_string(),
-                                                            ),
+                                                            permission_mode: Some(reported_mode),
                                                         },
                                                     );
                                                 }
@@ -492,6 +500,7 @@ impl AcpBackend {
             pending_prompts,
             stderr_tail,
             id_counter,
+            host_turbo,
         };
 
         // 握手 1: initialize
@@ -817,11 +826,15 @@ impl AcpBackend {
     }
 
     pub async fn current_permission_mode(&self) -> Option<String> {
+        if self.host_turbo.load(Ordering::SeqCst) {
+            return Some(protocol::ACP_TURBO_MODE.to_string());
+        }
         self.config.lock().await.current_mode_id.clone()
     }
 
     pub async fn available_permission_modes(&self) -> Vec<String> {
-        self.config.lock().await.mode_ids()
+        let server_modes = self.config.lock().await.mode_ids();
+        protocol::merge_available_modes_with_turbo(&server_modes)
     }
 
     async fn send_config_option_change(&mut self, config_id: &str, value: &str) -> Result<(), String> {
@@ -948,23 +961,16 @@ impl AcpBackend {
         self.set_thinking_level(next).await
     }
 
-    pub async fn set_permission_mode(&mut self, mode: String) -> Result<Value, String> {
-        let (config_id, allowed) = {
-            let cfg = self.config.lock().await;
-            let modes = cfg.mode_ids();
-            (cfg.mode_config_id.clone(), modes)
-        };
-        if !allowed.is_empty() && !allowed.iter().any(|m| m == &mode) {
-            return Err(format!(
-                "不支持的权限模式: {mode}（可选: {}）",
-                allowed.join(", ")
-            ));
-        }
+    async fn send_backend_mode_change(
+        &mut self,
+        config_id: Option<&str>,
+        target_mode: &str,
+    ) -> Result<(), String> {
         if let Some(cid) = config_id {
-            self.send_config_option_change(&cid, &mode).await?;
+            self.send_config_option_change(cid, target_mode).await?;
         } else {
             let req_id = self.next_id();
-            let req = protocol::build_set_mode_request(req_id, &self.acp_session_id, &mode);
+            let req = protocol::build_set_mode_request(req_id, &self.acp_session_id, target_mode);
             let resp = self
                 .send_rpc_wait(req, req_id, 15)
                 .await
@@ -972,15 +978,52 @@ impl AcpBackend {
             if let Some(err) = resp.get("error") {
                 return Err(format!("ACP 切换权限模式返回错误: {err}"));
             }
-            self.config.lock().await.current_mode_id = Some(mode.clone());
+            self.config.lock().await.current_mode_id = Some(target_mode.to_string());
         }
-        let current = self
-            .config
-            .lock()
+        Ok(())
+    }
+
+    pub async fn set_permission_mode(&mut self, mode: String) -> Result<Value, String> {
+        let (config_id, server_modes) = {
+            let cfg = self.config.lock().await;
+            (cfg.mode_config_id.clone(), cfg.mode_ids())
+        };
+
+        if mode == protocol::ACP_TURBO_MODE {
+            let prev_turbo = self.host_turbo.swap(true, Ordering::SeqCst);
+            if let Some(backing) = protocol::backing_mode_for_turbo(&server_modes) {
+                if let Err(e) = self
+                    .send_backend_mode_change(config_id.as_deref(), backing)
+                    .await
+                {
+                    self.host_turbo.store(prev_turbo, Ordering::SeqCst);
+                    return Err(e);
+                }
+            }
+            return Ok(json!({ "permissionMode": protocol::ACP_TURBO_MODE }));
+        }
+
+        if !server_modes.is_empty() && !server_modes.iter().any(|m| m == &mode) {
+            let allowed = protocol::merge_available_modes_with_turbo(&server_modes);
+            return Err(format!(
+                "不支持的权限模式: {mode}（可选: {}）",
+                allowed.join(", ")
+            ));
+        }
+
+        let prev_turbo = self.host_turbo.swap(false, Ordering::SeqCst);
+        if let Err(e) = self
+            .send_backend_mode_change(config_id.as_deref(), &mode)
             .await
-            .current_mode_id
-            .clone()
-            .unwrap_or(mode);
+        {
+            // 切往只读 plan 模式失败时保持关闭 Turbo，确保 Fail-Closed
+            if mode != "plan" {
+                self.host_turbo.store(prev_turbo, Ordering::SeqCst);
+            }
+            return Err(e);
+        }
+
+        let current = self.current_permission_mode().await.unwrap_or(mode);
         Ok(json!({ "permissionMode": current }))
     }
 
@@ -997,6 +1040,7 @@ impl AcpBackend {
     }
 
     pub async fn get_state(&mut self) -> Result<Value, String> {
+        let permission_mode = self.current_permission_mode().await;
         let cfg = self.config.lock().await;
         let model = cfg.current_model_id.as_ref().map(|id| {
             json!({
@@ -1010,7 +1054,7 @@ impl AcpBackend {
             "sessionFile": self.session_path,
             "model": model,
             "thinkingLevel": cfg.effective_thought_level(),
-            "permissionMode": cfg.current_mode_id,
+            "permissionMode": permission_mode,
         }))
     }
 

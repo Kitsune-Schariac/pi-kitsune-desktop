@@ -310,11 +310,16 @@ pub async fn spawn_worker_slot(
                     opts,
                 )
                 .await?;
-                // Stage 1 实测纠偏：Agy 只读必须显式切入 plan 模式！
+                // Stage 1 实测纠偏：Agy 只读必须显式切入 plan 模式；可写则应用默认权限模式
                 if is_readonly {
                     if let Err(e) = acp.set_permission_mode("plan".to_string()).await {
                         let _ = acp.stop().await;
                         return Err(format!("Agy 切换只读 plan 模式失败: {e}"));
+                    }
+                } else {
+                    let desired = cfg.agy_default_permission_mode.clone();
+                    if acp.current_permission_mode().await.as_deref() != Some(desired.as_str()) {
+                        let _ = acp.set_permission_mode(desired).await;
                     }
                 }
                 if let Some(ref m) = req.model {

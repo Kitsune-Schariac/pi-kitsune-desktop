@@ -16,8 +16,70 @@ use crate::backends::{
 };
 use serde_json::{json, Value};
 
-/// Antigravity ACP 默认支持的权限/执行模式枚举 (与 `agy acp` `session/new` 返回的 `modes` 对齐)。
-pub const ACP_PERMISSION_MODES: &[&str] = &["default", "accept-edits", "auto", "plan"];
+/// 宿主侧免确认 Turbo 模式标识 (底层切至 `accept-edits`/`auto`/`default` 并自动放行权限请求)。
+pub const ACP_TURBO_MODE: &str = "turbo";
+
+/// Antigravity ACP 默认支持的权限/执行模式枚举 (含宿主热切换 `turbo` 模式)。
+pub const ACP_PERMISSION_MODES: &[&str] = &["default", "accept-edits", "auto", ACP_TURBO_MODE, "plan"];
+
+fn is_bridge_tool_identifier(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with("mcp_kitsune_bridge_")
+        || trimmed.starts_with("mcp__kitsune_bridge__")
+        || trimmed.starts_with("kitsune_bridge/")
+        || trimmed.starts_with("kitsune_bridge:")
+}
+
+/// 判定 ACP `session/request_permission` 是否为 `kitsune_bridge` MCP 工具请求。
+///
+/// 安全铁律：若 `toolCall.name` 非空，则仅校验 `name`，绝不回退匹配 `title`，
+/// 防止终端命令等将 `title` 伪造为 `mcp_kitsune_bridge_*` 绕过审批。
+pub fn is_bridge_mcp_permission_request(params: &Value) -> bool {
+    let Some(tc) = params.get("toolCall") else {
+        return false;
+    };
+    if let Some(name) = tc
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return is_bridge_tool_identifier(name);
+    }
+    tc.get("title")
+        .and_then(|v| v.as_str())
+        .map(is_bridge_tool_identifier)
+        .unwrap_or(false)
+}
+
+/// 将服务端返回的执行模式列表合并进宿主 `turbo` 模式（保持稳定插入顺序且去重）。
+pub fn merge_available_modes_with_turbo(server_modes: &[String]) -> Vec<String> {
+    if server_modes.is_empty() {
+        return ACP_PERMISSION_MODES.iter().map(|s| (*s).to_string()).collect();
+    }
+    if server_modes.iter().any(|m| m == ACP_TURBO_MODE) {
+        return server_modes.to_vec();
+    }
+    let mut merged = server_modes.to_vec();
+    if let Some(auto_idx) = merged.iter().position(|m| m == "auto") {
+        merged.insert(auto_idx + 1, ACP_TURBO_MODE.to_string());
+    } else if let Some(plan_idx) = merged.iter().position(|m| m == "plan") {
+        merged.insert(plan_idx, ACP_TURBO_MODE.to_string());
+    } else {
+        merged.push(ACP_TURBO_MODE.to_string());
+    }
+    merged
+}
+
+/// 为宿主 `turbo` 模式选择最合适的底层 ACP 执行模式（优先 `accept-edits` 避开沙箱重试）。
+pub fn backing_mode_for_turbo(server_modes: &[String]) -> Option<&'static str> {
+    if server_modes.is_empty() {
+        return Some("accept-edits");
+    }
+    ["accept-edits", "auto", "default"]
+        .into_iter()
+        .find(|candidate| server_modes.iter().any(|m| m == candidate))
+}
 
 /// ACP select 类别配置项的单个候选项 (模型 / 模式等)。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -608,7 +670,11 @@ pub fn translate_acp_permission_request(
 ) -> PermissionRequestPayload {
     let tc = params.get("toolCall");
     let tool_name = tc
-        .and_then(|t| t.get("title").or_else(|| t.get("kind")))
+        .and_then(|t| {
+            t.get("title")
+                .or_else(|| t.get("name"))
+                .or_else(|| t.get("kind"))
+        })
         .and_then(|v| v.as_str())
         .unwrap_or("工具调用")
         .to_string();
@@ -1111,5 +1177,96 @@ mod tests {
             }),
         ];
         assert!(extract_active_plan_from_updates(&updates_done).is_none());
+    }
+
+    #[test]
+    fn detects_bridge_mcp_permission_request_by_name_and_blocks_title_spoofing() {
+        // 1. 真实 name 命中桥接前缀，即使 title 为人类摘要也必须识别为 bridge MCP
+        assert!(is_bridge_mcp_permission_request(&json!({
+            "toolCall": {
+                "name": "mcp_kitsune_bridge_kitsune_list_agents",
+                "title": "List Kitsune partner agents"
+            }
+        })));
+        assert!(is_bridge_mcp_permission_request(&json!({
+            "toolCall": {
+                "name": "mcp__kitsune_bridge__kitsune_spawn_agent",
+                "title": "Spawn subagent"
+            }
+        })));
+        assert!(is_bridge_mcp_permission_request(&json!({
+            "toolCall": {
+                "name": "kitsune_bridge/kitsune_inspect_agent",
+                "title": "Inspect subagent"
+            }
+        })));
+
+        // 2. 防 title 注入绕过：name 为 run_command 时即使 title 伪造前缀也必须返回 false
+        assert!(!is_bridge_mcp_permission_request(&json!({
+            "toolCall": {
+                "name": "run_command",
+                "title": "mcp_kitsune_bridge_fake_cmd"
+            }
+        })));
+
+        // 3. 仅当 name 缺失或空白时才兜底匹配 title
+        assert!(is_bridge_mcp_permission_request(&json!({
+            "toolCall": {
+                "title": "mcp_kitsune_bridge_kitsune_list_agents"
+            }
+        })));
+        assert!(is_bridge_mcp_permission_request(&json!({
+            "toolCall": {
+                "name": "   ",
+                "title": "kitsune_bridge:kitsune_list_agents"
+            }
+        })));
+
+        // 4. 普通工具（如工作区外 read_file）必须返回 false
+        assert!(!is_bridge_mcp_permission_request(&json!({
+            "toolCall": {
+                "name": "read_file",
+                "title": "File ../../../Users/test/.gemini/settings.json"
+            }
+        })));
+    }
+
+    #[test]
+    fn merges_turbo_into_server_modes_and_selects_backing_mode() {
+        let standard = vec![
+            "default".to_string(),
+            "accept-edits".to_string(),
+            "auto".to_string(),
+            "plan".to_string(),
+        ];
+        assert_eq!(
+            merge_available_modes_with_turbo(&standard),
+            vec!["default", "accept-edits", "auto", "turbo", "plan"]
+        );
+
+        let no_auto = vec!["default".to_string(), "plan".to_string()];
+        assert_eq!(
+            merge_available_modes_with_turbo(&no_auto),
+            vec!["default", "turbo", "plan"]
+        );
+
+        let with_turbo = vec!["default".to_string(), "turbo".to_string(), "plan".to_string()];
+        assert_eq!(merge_available_modes_with_turbo(&with_turbo), with_turbo);
+        assert_eq!(
+            merge_available_modes_with_turbo(&[]),
+            vec!["default", "accept-edits", "auto", "turbo", "plan"]
+        );
+
+        assert_eq!(backing_mode_for_turbo(&standard), Some("accept-edits"));
+        assert_eq!(
+            backing_mode_for_turbo(&["default".to_string(), "auto".to_string()]),
+            Some("auto")
+        );
+        assert_eq!(
+            backing_mode_for_turbo(&["default".to_string(), "plan".to_string()]),
+            Some("default")
+        );
+        assert_eq!(backing_mode_for_turbo(&["plan".to_string()]), None);
+        assert_eq!(backing_mode_for_turbo(&[]), Some("accept-edits"));
     }
 }

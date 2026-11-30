@@ -138,6 +138,7 @@ export type UserPromptResponse =
 export const PERMISSION_MODE_LABELS: Record<string, string> = {
   default: "默认询问",
   auto: "自动 (auto)",
+  turbo: "Turbo (免确认)",
   manual: "手动确认",
   acceptEdits: "自动编辑",
   "accept-edits": "自动编辑",

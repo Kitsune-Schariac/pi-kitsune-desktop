@@ -307,11 +307,14 @@ async fn ensure_member_runtime(
                             let _ = acp.set_thinking_level(lv.clone()).await;
                         }
                     }
-                    if !initial_readonly {
-                        if let Some(ref pm) = pmode {
-                            if !pm.trim().is_empty() {
-                                let _ = acp.set_permission_mode(pm.clone()).await;
-                            }
+                    if initial_readonly {
+                        let _ = acp.set_permission_mode("plan".to_string()).await;
+                    } else {
+                        let target = pmode
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| cfg.agy_default_permission_mode.clone());
+                        if acp.current_permission_mode().await.as_deref() != Some(target.as_str()) {
+                            let _ = acp.set_permission_mode(target).await;
                         }
                     }
                     let rid = Some(acp.acp_session_id().to_string());

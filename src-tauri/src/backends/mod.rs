@@ -644,11 +644,16 @@ impl AgentRuntime {
             }
             Self::Acp(rt) => {
                 let target = if readonly {
-                    "plan"
+                    "plan".to_string()
                 } else {
-                    restore_mode.unwrap_or("default")
+                    restore_mode
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            crate::agents_config::load_agents_config().agy_default_permission_mode
+                        })
                 };
-                let _ = rt.set_permission_mode(target.to_string()).await?;
+                let _ = rt.set_permission_mode(target).await?;
                 Ok(())
             }
         }

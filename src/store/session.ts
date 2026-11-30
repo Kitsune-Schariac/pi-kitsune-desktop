@@ -401,11 +401,13 @@ export const useSessionStore = create<SessionStore>((set, get) => {
     // reattach: detached 会话切回时后台重建子进程, mtime 守卫决定是否重读 entries
     reattachSession: async (sessionId, cwd, sessionPath, agentKind) => {
       const epoch = ++reattachEpoch;
-      const kind = normalizeAgentKind(agentKind ?? get().sessions[sessionId]?.agentKind);
+      const curSess = get().sessions[sessionId];
+      const kind = normalizeAgentKind(agentKind ?? curSess?.agentKind);
+      const prevMode = curSess?.permissionMode ?? null;
       // 复用 start_session 传原 sessionId: Rust 侧 rebind 事件流到原 id, 缓存 entries 不用迁移 key
       try {
         await invoke("start_session", {
-          cwd, agentKind: kind, provider: null, model: null, sessionPath, sessionId,
+          cwd, agentKind: kind, provider: null, model: null, permissionMode: prevMode, sessionPath, sessionId,
         });
       } catch (e) {
         patch(sessionId, { error: `重连会话失败: ${String(e)}` });
@@ -1088,8 +1090,8 @@ export const useSessionStore = create<SessionStore>((set, get) => {
 
     setPermissionMode: async (sessionId, mode) => {
       try {
-        await invoke("set_permission_mode", { sessionId, mode });
-        patch(sessionId, { permissionMode: mode });
+        const data = await invoke<{ permissionMode?: string } | null>("set_permission_mode", { sessionId, mode });
+        patch(sessionId, { permissionMode: data?.permissionMode ?? mode, error: null });
       } catch (e) {
         patch(sessionId, { error: `切换权限模式失败: ${String(e)}` });
       }

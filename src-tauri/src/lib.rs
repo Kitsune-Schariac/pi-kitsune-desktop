@@ -448,6 +448,14 @@ async fn start_session(
                     return Err(e);
                 }
             };
+            let desired_mode = permission_mode
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| cfg.agy_default_permission_mode.clone());
+            if acp.current_permission_mode().await.as_deref() != Some(desired_mode.as_str()) {
+                if let Err(e) = acp.set_permission_mode(desired_mode.clone()).await {
+                    eprintln!("[start_session] AGY 应用初始权限模式 {desired_mode} 失败: {e}");
+                }
+            }
             let entries = acp.take_initial_entries();
             let initial_plan = acp.take_initial_plan();
             let resolved_session_path = acp.session_path();
