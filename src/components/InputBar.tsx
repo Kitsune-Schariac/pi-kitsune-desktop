@@ -47,12 +47,13 @@ function MiniSelect({ label, icon: Icon, value, options, onChange, disabled, ope
       <button
         onClick={() => setOpenSel(!openSel)}
         disabled={disabled}
-        className="flex h-8 items-center gap-1 rounded-md px-2 text-label text-fg-2 transition duration-fast ease-out hover:bg-hover hover:text-fg disabled:opacity-40"
+        aria-expanded={openSel}
+        className="composer-opt-chip"
         title={label}
       >
-        <Icon className="h-3 w-3 shrink-0 text-fg-4" />
+        <Icon className="h-[14px] w-[14px]" />
         <span className="composer-meta-label max-w-[90px] truncate">{value}</span>
-        <ChevronDown className="h-3 w-3 shrink-0 text-fg-4" />
+        <ChevronDown className="cv h-3 w-3" />
       </button>
       {openSel && (
         <div className="popover absolute bottom-full right-0 z-50 mb-2 max-h-64 min-w-[140px] overflow-auto p-1 view-in-soft">
@@ -117,18 +118,17 @@ function ModelPicker({
       <button
         onClick={() => setOpenSel(!openSel)}
         disabled={disabled}
-        className="flex h-8 items-center gap-1 rounded-md px-2 text-label text-fg-2 transition duration-fast ease-out hover:bg-hover hover:text-fg disabled:opacity-40"
+        aria-expanded={openSel}
+        className="composer-opt-chip"
         title="切换模型与供应商"
       >
-        <Cpu className="h-3 w-3 shrink-0 text-fg-4" />
+        <Cpu className="h-[14px] w-[14px]" />
         {model ? (
-          <span className="composer-meta-label max-w-[150px] truncate text-label text-fg">
-            {model.name}
-          </span>
+          <span className="composer-meta-label max-w-[150px] truncate">{model.name}</span>
         ) : (
           <span className="composer-meta-label text-fg-4">选择模型</span>
         )}
-        <ChevronDown className="h-3 w-3 shrink-0 text-fg-4" />
+        <ChevronDown className="cv h-3 w-3" />
       </button>
       {openSel && (
         <div className="popover absolute bottom-full right-0 z-50 mb-2 w-80 overflow-hidden view-in-soft">
@@ -178,6 +178,8 @@ function ModelPicker({
 
 // textarea 自动增高的最大高度: 12 行 × 行高 20px + 垂直 padding 16px
 const TEXTAREA_MAX_HEIGHT = 12 * 20 + 16;
+// 上下文圆环周长 (r = 6)
+const CTX_RING_C = 2 * Math.PI * 6;
 
 export function InputBar({
   emptyProject,
@@ -963,14 +965,15 @@ export function InputBar({
           onKeyUp={handleKeyUp}
           onMouseUp={handleCursorMove}
           onPaste={handlePaste}
+          // 占位只说当前状态; 快捷键说明挪进引用 / 命令 / 发送 / 中止钮的悬停提示, 行为不变
           placeholder={
             summonTarget
-              ? `向 ${AGENT_META[summonTarget]?.label ?? summonTarget} 发起只读召唤，Enter 发送…`
+              ? `向 ${AGENT_META[summonTarget]?.label ?? summonTarget} 发起只读召唤`
               : isStreaming
                 ? caps.steer
-                  ? "运行中: Enter 发 steer 指导, Alt+Enter 排队后续"
-                  : "Agent 正在运行中…"
-                : "输入消息, Enter 发送 (@ 召唤伙伴/引用文件, / 命令)"
+                  ? "运行中，可以补充指导"
+                  : "Agent 正在运行"
+                : "输入消息"
           }
           rows={2}
           className="max-h-[256px] w-full resize-none overflow-y-auto bg-transparent px-5 pb-1 pt-4 text-lead leading-relaxed text-fg outline-none placeholder:text-fg-4"
@@ -995,14 +998,12 @@ export function InputBar({
                     setProjectOpen(next);
                   }}
                   aria-expanded={projectOpen}
-                  className={`flex h-8 max-w-[min(180px,100%)] items-center gap-2 rounded-md px-2 text-label transition duration-fast ease-out hover:bg-hover hover:text-fg ${
-                    projectOpen ? "bg-hover text-fg" : "text-fg-2"
-                  }`}
+                  className="composer-opt-chip max-w-[min(180px,100%)]"
                   title="切换项目"
                 >
-                  <FolderGit2 className="h-[14px] w-[14px] shrink-0 text-fg-4" />
+                  <FolderGit2 className="h-[14px] w-[14px]" />
                   <span className="composer-project-label truncate">{emptyProjectDisplay}</span>
-                  <ChevronDown className="h-3 w-3 shrink-0 text-fg-4" />
+                  <ChevronDown className="cv h-3 w-3" />
                 </button>
                 {projectOpen && (
                   <div className="popover absolute bottom-full left-0 z-50 mb-2 max-h-64 w-60 overflow-auto p-1 view-in-soft">
@@ -1040,12 +1041,10 @@ export function InputBar({
                   setCtxOpen(next);
                 }}
                 aria-expanded={ctxOpen}
-                className={`composer-opt-chip flex h-8 items-center gap-2 rounded-md px-2 text-label transition duration-fast ease-out hover:bg-hover hover:text-fg ${
-                  ctxOpen ? "bg-hover text-fg" : "text-fg-2"
-                }`}
-                title="添加引用 (@ 也可触发, 图片和文件可直接粘贴或拖入)"
+                className="composer-opt-chip"
+                title="引用文件或召唤伙伴（@）；图片和文件也可直接粘贴或拖入"
               >
-                <Paperclip className="h-[14px] w-[14px] shrink-0 text-fg-4" />
+                <Paperclip className="h-[14px] w-[14px]" />
                 <span className="composer-opt-label">引用</span>
               </button>
               {ctxOpen && (
@@ -1060,33 +1059,37 @@ export function InputBar({
               ref={commandBtnRef}
               onClick={toggleSlashCommand}
               aria-expanded={popup?.kind === "command"}
-              className={`composer-opt-chip flex h-8 shrink-0 items-center gap-2 rounded-md px-2 text-label transition duration-fast ease-out hover:bg-hover hover:text-fg ${
-                popup?.kind === "command" ? "bg-hover text-fg" : "text-fg-2"
-              }`}
-              title="/ 命令"
+              className="composer-opt-chip"
+              title="命令（/）"
             >
-              <Slash className="h-[14px] w-[14px] shrink-0 text-fg-4" />
+              <Slash className="h-[14px] w-[14px]" />
               <span className="composer-opt-label">命令</span>
             </button>
           </div>
 
           {/* 右下: 上下文用量 / 模型 / 思考 / 发送 */}
           <div className="flex shrink-0 items-center gap-1">
-            {/* 上下文用量: 文字标签 + 进度条 + 百分比 (P5: 用量不再是裸色点) */}
+            {/* 上下文用量: 14px 圆环 + 百分比; 窄宽下 (@container) 只留圆环。
+                圆环不做过渡: 每轮才变一次, 而且 stroke-dasharray 不在「只动 transform / opacity」之内 */}
             <div
-              className="flex h-8 items-center gap-2 px-2 text-label"
+              className="flex h-8 items-center gap-2 px-2 text-label tabular-nums text-fg-3"
               title={cuText ? `上下文 ${cuText} tokens` : "暂无上下文统计"}
             >
-              <span className="composer-ctx-label whitespace-nowrap text-fg-3">上下文</span>
-              <div className="h-1 w-10 shrink-0 overflow-hidden rounded-full bg-well">
-                <div
-                  className={`h-full rounded-full transition-[width,background-color] duration-base ease-out ${
-                    percent === null ? "bg-fg-4" : percent > 85 ? "bg-err" : "bg-fg-2"
-                  }`}
-                  style={{ width: percent === null ? "0%" : `${Math.min(100, percent)}%` }}
-                />
-              </div>
-              <span className="tabular-nums text-fg-3">
+              <svg viewBox="0 0 16 16" className="h-[14px] w-[14px] shrink-0 -rotate-90" aria-hidden>
+                <circle cx="8" cy="8" r="6" fill="none" stroke="var(--line-2)" strokeWidth="2.5" />
+                {percent !== null && percent > 0 && (
+                  <circle
+                    cx="8"
+                    cy="8"
+                    r="6"
+                    fill="none"
+                    stroke={percent > 85 ? "var(--err)" : "var(--fg-2)"}
+                    strokeWidth="2.5"
+                    strokeDasharray={`${(Math.min(100, percent) / 100) * CTX_RING_C} ${CTX_RING_C}`}
+                  />
+                )}
+              </svg>
+              <span className="composer-ctx-label">
                 {percent === null ? "--" : `${Math.round(percent)}%`}
               </span>
             </div>
@@ -1131,21 +1134,25 @@ export function InputBar({
               />
             )}
 
+            {/* 发送键三态: 没内容灰 (disabled) / 有内容强调色 (data-ready) / 运行中深色实心方块中止键 */}
             {isStreaming && !summonTarget ? (
               <button
                 onClick={() => activeSessionId && abort(activeSessionId)}
                 className="composer-send"
                 data-stop="true"
-                title="中止 (Enter 发 steer 指导)"
+                title="中止（运行中 Enter 发指导，Alt+Enter 排队）"
+                aria-label="中止"
               >
-                <Square className="h-[14px] w-[14px]" />
+                <Square className="h-3 w-3 fill-current" />
               </button>
             ) : (
               <button
                 onClick={() => handleSend("prompt")}
                 disabled={!text.trim() && refs.length === 0}
+                data-ready={Boolean(text.trim() || refs.length > 0)}
                 className="composer-send"
-                title={summonTarget ? `只读召唤 ${AGENT_META[summonTarget]?.label ?? summonTarget}` : "发送"}
+                title={summonTarget ? `只读召唤 ${AGENT_META[summonTarget]?.label ?? summonTarget}（Enter）` : "发送（Enter）"}
+                aria-label="发送"
               >
                 <Send className="h-4 w-4" />
               </button>
@@ -1156,9 +1163,10 @@ export function InputBar({
         {/* 本轮运行统计: 顶替 pi-kitsune-ui 那条终端专用提示 (它带 ANSI + Nerd Font 码点, 已在
             store 的 notify 分支被过滤)。运行中实时跳动, settled 后定格, 下一轮 agent_start 重置 */}
         {turnStats && (
+          // 与工具栏之间只隔 4px, 不画分隔线; 运行中提亮一档表示还在跳
           <div
-            className={`mx-5 flex h-9 items-center gap-4 border-t border-line text-label tabular-nums transition-colors duration-fast ease-out ${
-              isStreaming ? "text-fg-2" : "text-fg-4"
+            className={`mx-5 -mt-1 mb-2 flex h-5 items-center gap-4 text-meta tabular-nums transition-colors duration-fast ease-out ${
+              isStreaming ? "text-fg-3" : "text-fg-4"
             }`}
           >
             <span className="flex items-center gap-1" title="本轮输入 token">

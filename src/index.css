@@ -1058,83 +1058,82 @@ main[data-dock="pinned"] .toasts {
 .ai-reply-wrap:not(:last-child) .chat-copy {
   background: var(--bg);
 }
-.chat-copy {
+/* 消息操作 (复制、请伙伴看看) 整组显隐: 平时透明, 所属消息悬停 / 组内键盘聚焦 / 菜单展开 / 刚复制完时出现;
+   触屏常显。用 opacity 不用 display, 布局不跳 */
+.msg-actions {
   opacity: 0;
+  transition: opacity 150ms var(--ease);
 }
-.msg-user:hover .chat-copy,
-.ai-reply-wrap:hover .chat-copy,
-.chat-copy:focus-visible,
-.chat-copy.done {
+.msg-user:hover > .msg-actions,
+.ai-reply-wrap:hover > .msg-actions,
+.msg-actions:has(:focus-visible, [aria-expanded="true"], .done) {
   opacity: 1;
 }
+@media (hover: none) {
+  .msg-actions {
+    opacity: 1;
+  }
+}
 
-/* ---- 推理折叠: 胶囊按钮, 展开为凹陷卡 ---- */
-.think-head {
+/* ---- 安静行: 推理块头与步骤组头共用 (原型 .tr) —— 无底无框无阴影, 悬停才有浅底 ---- */
+.think-head,
+.steps-head {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 26px;
-  padding: 0 10px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--fg) 5%, transparent);
+  gap: 8px;
+  width: fit-content;
+  max-width: calc(100% + 16px);
+  height: 28px;
+  margin-left: -8px;
+  padding: 0 8px;
+  border-radius: 8px;
   font-size: var(--fs-label);
   color: var(--fg-3);
-  transition: color 0.15s var(--ease), background-color 0.15s var(--ease);
+  text-align: left;
+  transition: background-color 150ms var(--ease), color 150ms var(--ease);
 }
-.think-head:hover {
-  color: var(--fg);
+.think-head:hover,
+.steps-head:hover {
+  background: var(--hover);
+  color: var(--fg-2);
 }
 .think-len {
   font-variant-numeric: tabular-nums;
   color: var(--fg-4);
 }
+/* 箭头: 收起时朝右, 展开转到朝下 */
 .chev {
   transform: rotate(-90deg);
-  transition: transform 0.25s var(--ease);
+  transition: transform 150ms var(--ease);
 }
 .open > .think-head .chev,
 .open > .steps-head .chev {
   transform: none;
 }
+/* 展开内容 (原型 .xp): 浅底圆角块, 直接出现配 120ms 淡入, 不做高度动画 */
 .think-body {
-  margin-top: 8px;
-  padding: 14px 18px;
-  border-radius: 16px;
-  background: color-mix(in srgb, var(--fg) 4%, transparent);
+  margin-top: 4px;
+  padding: 12px 16px;
+  border-radius: 14px;
+  background: var(--hover);
   font-size: var(--fs-body);
-  line-height: 1.8;
+  line-height: 1.75;
   color: var(--fg-3);
   white-space: pre-wrap;
   overflow-wrap: break-word;
-  animation: chat-rise 0.28s var(--ease-in);
+  animation: quiet-fade 120ms linear;
+}
+@keyframes quiet-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 @keyframes chat-rise {
   from { opacity: 0; transform: translateY(4px); }
   to { opacity: 1; transform: none; }
 }
 
-/* ---- 步骤卡片 ---- */
-.steps {
-  overflow: hidden;
-  background: var(--card);
-  border-radius: 16px;
-}
+/* ---- 步骤组: 外层不再是卡片, 只剩安静行 + 展开块 ---- */
 /* 失败不再整圈描红 (硬): 只靠状态图标与「N 失败」字样标红 */
-.steps-head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  height: 42px;
-  padding: 0 16px;
-  font-size: var(--fs-body);
-  color: var(--fg-3);
-  text-align: left;
-  transition: background-color 0.15s var(--ease);
-}
-.steps-head:hover {
-  background: var(--hover);
-}
 .steps-status {
   display: grid;
   flex: none;
@@ -1148,49 +1147,39 @@ main[data-dock="pinned"] .toasts {
 }
 .steps-title {
   flex: none;
-  color: var(--fg);
+  font-weight: 500;
+  color: var(--fg-2);
 }
 .steps-tools {
   min-width: 0;
   overflow: hidden;
-  font-size: var(--fs-meta);
   font-variant-numeric: tabular-nums;
-  color: var(--fg-4);
+  color: var(--fg-3);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .steps-err {
   flex: none;
-  font-size: var(--fs-label);
   color: var(--err);
 }
 .steps-dur {
   font-variant-numeric: tabular-nums;
   flex: none;
-  margin-left: auto;
-  font-size: var(--fs-label);
   color: var(--fg-4);
 }
 .steps-head .chev {
   flex: none;
   color: var(--fg-4);
 }
-/* 外圆角 16 − 内边距 6 = 行圆角 10; 分隔线内缩, 不顶到卡片两边 */
+/* 展开块 (原型 .xp): 浅底, 外圆角 14 − 内边距 6 ≈ 行圆角 10 (同心); 直接出现配淡入 */
 .steps-list {
   position: relative;
   list-style: none;
-  margin: 0;
+  margin: 4px 0 0;
   padding: 6px;
-  animation: chat-rise 0.24s var(--ease-in);
-}
-.steps-list::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  left: 16px;
-  right: 16px;
-  height: 1px;
-  background: var(--line);
+  border-radius: 14px;
+  background: var(--hover);
+  animation: quiet-fade 120ms linear;
 }
 
 /* ---- 步骤行 ---- */
@@ -1510,7 +1499,38 @@ main[data-dock="pinned"] .toasts {
   }
 }
 
-/* 发送 / 中止: 圆形强调色钮, 运行中转描边圆 */
+/* 工具栏按钮 (原型 .cb): 全部 32px 幽灵钮, 引用 / 命令 / 项目 / 模型 / 思考 / 权限共用 */
+.composer-opt-chip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 10px;
+  font-size: var(--fs-label);
+  color: var(--fg-2);
+  transition: background-color 150ms var(--ease), color 150ms var(--ease);
+}
+.composer-opt-chip:hover:not(:disabled),
+.composer-opt-chip[aria-expanded="true"] {
+  background: var(--hover);
+  color: var(--fg);
+}
+.composer-opt-chip:disabled {
+  opacity: 0.4;
+}
+.composer-opt-chip > svg {
+  flex: none;
+  color: var(--fg-3);
+}
+.composer-opt-chip > svg.cv {
+  margin-left: -2px;
+  color: var(--fg-4);
+}
+
+/* 发送键三态: 没内容灰 (disabled) / 有内容强调色 (data-ready) / 运行中深色中止键 (data-stop)。
+   三态之间只过渡底色和字色; 按下有 0.94 的回弹 */
 .composer-send {
   flex: none;
   display: grid;
@@ -1518,23 +1538,20 @@ main[data-dock="pinned"] .toasts {
   width: 32px;
   height: 32px;
   border-radius: 50%;
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+  color: var(--fg-4);
+  transition: background-color 150ms linear, color 150ms linear, transform 150ms var(--ease);
+}
+.composer-send[data-ready="true"] {
   background: var(--accent);
   color: var(--on-accent);
-  transition: transform 0.15s var(--ease), background-color 0.2s var(--ease), opacity 0.2s var(--ease);
 }
-.composer-send:hover:not(:disabled) {
-  transform: scale(1.05);
+.composer-send[data-stop="true"] {
+  background: var(--fg);
+  color: var(--bg);
 }
 .composer-send:active:not(:disabled) {
   transform: scale(0.94);
-}
-.composer-send:disabled {
-  opacity: 0.25;
-}
-.composer-send[data-stop="true"] {
-  background: var(--card);
-  color: var(--fg);
-  box-shadow: inset 0 0 0 1.5px var(--fg);
 }
 
 /* 排队条: 贴输入卡上沿的整行计数条 */
@@ -1959,11 +1976,12 @@ main[data-dock="pinned"] .toasts {
 
 /* 行内代码 */
 /* 行内代码: 无描边的浅底药丸; 折行时两段各自带圆角与内边距 */
+/* 行内代码: 底色压到 4% 不抢正文; 字号落在 13px 整数档 (原 0.86em 在 15px 正文下是 12.9px 碎字号) */
 .markdown-body code {
   padding: 0.15em 0.45em;
   border-radius: 6px;
-  background: color-mix(in srgb, var(--fg) 6%, transparent);
-  font-size: 0.86em;
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+  font-size: var(--fs-body);
   color: var(--fg-2);
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;

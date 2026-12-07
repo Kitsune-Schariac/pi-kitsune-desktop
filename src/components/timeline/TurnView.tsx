@@ -252,7 +252,7 @@ function PendingRow({ phase }: { phase: PendingPhase }) {
   );
 }
 
-/** 推理过程: 「推理 · N 字」胶囊 (默认收起), 展开为凹陷卡里的灰字 */
+/** 推理过程: 「推理 N 字」安静行 (默认收起), 展开为浅底块里的灰字 */
 const ThinkingView = memo(function ThinkingView({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
   return (

@@ -276,7 +276,7 @@ export function RoomInputBar({
             onChange={handleChange}
             onKeyDown={handleKeyDown}
             rows={2}
-            placeholder="输入群聊消息，@ 点名成员或 @all 并行评审，Enter 发送…"
+            placeholder="输入群聊消息"
             className="max-h-[256px] w-full resize-none overflow-y-auto bg-transparent px-5 pb-1 pt-3 text-lead leading-relaxed text-fg outline-none placeholder:text-fg-4"
           />
 
@@ -290,16 +290,20 @@ export function RoomInputBar({
                   className="composer-send"
                   data-stop="true"
                   title="全部停止"
+                  aria-label="全部停止"
                 >
-                  <Square className="h-[14px] w-[14px]" />
+                  <Square className="h-3 w-3 fill-current" />
                 </button>
               )}
+              {/* 与单聊同一套三态: 没内容灰 / 有内容强调色; 运行中的中止是旁边单独的深色键 (群聊运行中也能继续发) */}
               <button
                 type="button"
                 onClick={() => void handleSend()}
                 disabled={!text.trim()}
+                data-ready={Boolean(text.trim())}
                 className="composer-send"
-                title="发送群聊消息"
+                title="发送（Enter）；@ 点名成员，@all 并行只读评审"
+                aria-label="发送"
               >
                 <Send className="h-4 w-4" />
               </button>
