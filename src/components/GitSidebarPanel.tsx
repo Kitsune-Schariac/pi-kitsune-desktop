@@ -375,13 +375,13 @@ export function GitSidebarPanel({ cwd, onClose }: Props) {
                 </span>
               )}
               {!!status?.ahead && (
-                <span className="flex shrink-0 items-center font-mono text-meta tabular-nums text-ok" title={`领先 ${status.ahead} 提交`}>
+                <span className="flex shrink-0 items-center tabular-nums text-meta text-ok" title={`领先 ${status.ahead} 提交`}>
                   <ArrowUp className="h-3 w-3" />
                   {status.ahead}
                 </span>
               )}
               {!!status?.behind && (
-                <span className="flex shrink-0 items-center font-mono text-meta tabular-nums text-warn" title={`落后 ${status.behind} 提交`}>
+                <span className="flex shrink-0 items-center tabular-nums text-meta text-warn" title={`落后 ${status.behind} 提交`}>
                   <ArrowDown className="h-3 w-3" />
                   {status.behind}
                 </span>
@@ -427,7 +427,7 @@ export function GitSidebarPanel({ cwd, onClose }: Props) {
                         <FilePen className="h-3 w-3" />
                         <span>变更</span>
                         {changeCount > 0 && (
-                          <span className="font-mono text-meta tabular-nums text-fg-4">
+                          <span className="tabular-nums text-meta text-fg-4">
                             {changeCount}
                           </span>
                         )}
@@ -450,7 +450,7 @@ export function GitSidebarPanel({ cwd, onClose }: Props) {
                         <FolderGit2 className="h-3 w-3" />
                         <span>分支</span>
                         {worktrees && worktrees.length > 1 && (
-                          <span className="font-mono text-meta tabular-nums text-fg-4">
+                          <span className="tabular-nums text-meta text-fg-4">
                             {worktrees.length}
                           </span>
                         )}

@@ -207,7 +207,7 @@ export function GitBranchesView({
                     )}
                   </div>
 
-                  <div className="flex shrink-0 items-center gap-1 font-mono text-meta tabular-nums">
+                  <div className="flex shrink-0 items-center gap-1 tabular-nums text-meta">
                     {b.ahead > 0 && (
                       <span className="flex items-center text-ok" title={`领先 ${b.ahead} 提交`}>
                         <ArrowUp className="h-3 w-3" />

@@ -129,7 +129,7 @@ export default function App() {
                 <StageHead />
                 {/* 错误提示放头部下方: 悬浮输入框会盖住底部区域, 放底部看不见 */}
                 {active.error && (
-                  <div className="shrink-0 border-b border-line bg-[color-mix(in_srgb,var(--err)_8%,var(--bg))] px-5 py-2 text-body text-err">
+                  <div className="shrink-0 bg-[color-mix(in_srgb,var(--err)_8%,var(--bg))] px-5 py-2 text-body text-err">
                     {active.error}
                   </div>
                 )}
@@ -171,7 +171,7 @@ export default function App() {
           {/* Skill / Package 抽屉: settings 走全屏视图, 不进抽屉, 否则多出空白抽屉 */}
           {(panel === "skills" || panel === "packages") && (
             <div className="absolute inset-0 z-40 flex justify-end bg-black/10">
-              <div className="flex h-full w-[380px] flex-col border-l border-line bg-pane shadow-lg view-in-soft">
+              <div className="flex h-full w-[380px] flex-col bg-pane shadow-lg view-in-soft">
                 <div className="bar justify-between pl-5 pr-3">
                   <span className="text-lead font-semibold text-fg">
                     {panel === "skills" ? "Skill 管理" : "pi Package"}

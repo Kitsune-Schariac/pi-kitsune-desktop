@@ -77,7 +77,7 @@ export function SettingsWindow({
             );
           })}
         </nav>
-        <div className="hidden h-10 shrink-0 items-center border-t border-line px-5 text-meta text-fg-4 xl:flex">
+        <div className="hidden h-10 shrink-0 items-center px-5 text-meta text-fg-4 xl:flex">
           Pi Kitsune · 设置
         </div>
       </aside>

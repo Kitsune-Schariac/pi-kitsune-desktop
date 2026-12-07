@@ -29,7 +29,7 @@ export function ActionStrip({
           <Wrench className="h-[13px] w-[13px] text-fg-3" />
           执行动作解析
         </span>
-        <span className="flex items-center gap-2 font-mono text-meta tabular-nums text-fg-3">
+        <span className="flex items-center gap-2 tabular-nums text-meta text-fg-3">
           {data.runningTools > 0 && <span className="live-dot" />}
           <span>{data.totalTools} 步</span>
           {data.totalDurationSec != null && <span>· {formatDuration(data.totalDurationSec)}</span>}
@@ -46,7 +46,7 @@ export function ActionStrip({
               <div className="flex items-center gap-2 text-meta">
                 <span className="min-w-0 flex-1 truncate text-fg-2">{cat.label}</span>
                 {cat.key === "edit" && (data.linesAdded > 0 || data.linesDeleted > 0) && (
-                  <span className="font-mono tabular-nums">
+                  <span className="tabular-nums">
                     <span className="text-ok">+{data.linesAdded}</span>
                     {data.linesDeleted > 0 && (
                       <span className="ml-1 text-err">−{data.linesDeleted}</span>
@@ -54,14 +54,14 @@ export function ActionStrip({
                   </span>
                 )}
                 {cat.errors > 0 && (
-                  <span className="font-mono tabular-nums text-err">{cat.errors} 错</span>
+                  <span className="tabular-nums text-err">{cat.errors} 错</span>
                 )}
                 {cat.hasDuration && cat.durationSec > 0 && (
-                  <span className="font-mono tabular-nums text-fg-4">
+                  <span className="tabular-nums text-fg-4">
                     {formatDuration(cat.durationSec)}
                   </span>
                 )}
-                <span className="w-7 text-right font-mono font-medium tabular-nums text-fg">
+                <span className="w-7 text-right tabular-nums font-medium text-fg">
                   {cat.count}
                 </span>
               </div>
@@ -79,15 +79,15 @@ export function ActionStrip({
       )}
 
       {/* 行为健康与模型元信息紧凑行 */}
-      <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-line pt-2 text-meta tabular-nums text-fg-3">
+      <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-meta tabular-nums text-fg-3">
         {data.thinkingRatio != null && (
           <span>
-            思考占比 <b className="font-mono font-medium text-fg-2">{data.thinkingRatio.toFixed(0)}%</b>
+            思考占比 <b className="tabular-nums font-medium text-fg-2">{data.thinkingRatio.toFixed(0)}%</b>
           </span>
         )}
         {speed != null && speed > 0 && (
           <span>
-            速度 <b className="font-mono font-medium text-fg-2">{speed.toFixed(0)} tok/s</b>
+            速度 <b className="tabular-nums font-medium text-fg-2">{speed.toFixed(0)} tok/s</b>
           </span>
         )}
         {data.errorTools > 0 && data.lastErrorStepId && (
@@ -105,7 +105,7 @@ export function ActionStrip({
 
       {/* 模型胶囊行 */}
       <div className="mt-2 flex flex-wrap items-center gap-1 text-meta">
-        <span className="truncate rounded-sm bg-well px-2 py-1 font-mono text-fg-2" title={model ? `${model.provider}/${model.id}` : ""}>
+        <span className="truncate rounded-sm bg-well px-2 py-1 tabular-nums text-fg-2" title={model ? `${model.provider}/${model.id}` : ""}>
           {model ? model.id : "—"}
         </span>
         {model?.provider && (
@@ -116,7 +116,7 @@ export function ActionStrip({
 
       {/* 可折叠单工具 Top 分布 */}
       {data.topTools.length > 0 && (
-        <div className="mt-2 border-t border-line pt-2">
+        <div className="mt-3">
           <button
             type="button"
             onClick={() => setShowTools((v) => !v)}

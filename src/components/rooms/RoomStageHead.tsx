@@ -229,7 +229,7 @@ export function RoomStageHead({ meta }: { meta: RoomMeta }) {
     [];
 
   return (
-    <header className="shrink-0 border-b border-line bg-bg">
+    <header className="shrink-0 bg-bg">
       {/* 第一行：与单聊 StageHead 同高 (--bar-h) */}
       <div className="bar gap-3 border-b-0 px-5">
         <Users className="h-4 w-4 shrink-0 text-accent" />
@@ -268,7 +268,7 @@ export function RoomStageHead({ meta }: { meta: RoomMeta }) {
             <button
               type="button"
               onClick={() => setCostOpen((v) => !v)}
-              className="flex h-7 items-center gap-1 rounded-md px-2 font-mono text-meta tabular-nums text-fg-3 transition-colors duration-fast ease-out hover:bg-hover hover:text-fg"
+              className="flex h-7 items-center gap-1 rounded-md px-2 tabular-nums text-meta text-fg-3 transition-colors duration-fast ease-out hover:bg-hover hover:text-fg"
               title="查看群聊各成员累计用量与花费"
             >
               <Coins className="h-3 w-3" />
@@ -296,7 +296,7 @@ export function RoomStageHead({ meta }: { meta: RoomMeta }) {
                           <span className="truncate text-fg-2">{b.alias}</span>
                           <span className="text-fg-4">({b.turns}轮)</span>
                         </span>
-                        <span className="shrink-0 font-mono text-fg-3">
+                        <span className="shrink-0 tabular-nums text-fg-3">
                           {b.cost != null
                             ? `$${b.cost.toFixed(4)}`
                             : b.input + b.output > 0
@@ -362,7 +362,7 @@ export function RoomStageHead({ meta }: { meta: RoomMeta }) {
                     className="flex h-8 w-full items-center justify-between rounded-md px-3 text-left text-label text-fg-2 hover:bg-hover hover:text-fg"
                   >
                     <span>自动接力</span>
-                    <span className="font-mono text-meta text-fg-4">
+                    <span className="tabular-nums text-meta text-fg-4">
                       {meta.routing.autoRelay ? "开" : "关"}
                     </span>
                   </button>

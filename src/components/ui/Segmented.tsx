@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 
-// 分段控件: 浅填充轨道 + 选中项浮起成小卡片 (卡片底 + 小阴影)。
+// 分段控件: 浅填充轨道 + 选中项浮起成小块 (选中底 + 小阴影)。
 // 全站「几个互斥视图 / 取值之间切换」只用它: 会话列表的最近/项目、检查器页签、统计时间范围、
 // 外观模式、接口类型、思考档位……不再有下划线页签与各自手写的按钮组。
 // 受控组件: value 为 null 表示当前没有选中项。
@@ -66,7 +66,7 @@ export function Segmented<T extends string>({
               fill ? "min-w-0 flex-1" : ""
             } ${SEG_SIZE[size]} ${
               on
-                ? "bg-card font-medium text-fg shadow-[var(--shadow-sm),inset_0_0_0_1px_var(--edge)]"
+                ? "bg-sel font-medium text-fg shadow-sm"
                 : "text-fg-3 hover:text-fg"
             }`}
           >

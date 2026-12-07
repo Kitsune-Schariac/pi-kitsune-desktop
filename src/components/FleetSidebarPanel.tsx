@@ -373,7 +373,7 @@ export function FleetSidebarPanel({ onClose }: Props) {
             <div className="flex items-center justify-between gap-2 border-t border-line bg-well/40 px-3 py-2 text-meta tabular-nums text-fg-3">
               <span>
                 运行中进程{" "}
-                <b className={`font-mono font-medium ${budget.activeCount >= budget.maxCount ? "text-warn" : "text-fg"}`}>
+                <b className={`tabular-nums font-medium ${budget.activeCount >= budget.maxCount ? "text-warn" : "text-fg"}`}>
                   {budget.activeCount}/{budget.maxCount}
                 </b>
                 {budget.idleWorkerCount > 0 && (
@@ -399,17 +399,17 @@ export function FleetSidebarPanel({ onClose }: Props) {
               <span className="flex items-center gap-1">
                 {totals.activeCount > 0 && <span className="live-dot" />}
                 <span>
-                  <b className="font-mono font-medium text-fg">{totals.activeCount}</b> 活跃
+                  <b className="tabular-nums font-medium text-fg">{totals.activeCount}</b> 活跃
                 </span>
               </span>
               <span>
-                共 <b className="font-mono font-medium text-fg-2">{totals.count}</b> 次
+                共 <b className="tabular-nums font-medium text-fg-2">{totals.count}</b> 次
               </span>
               {totals.tokens > 0 && (
-                <span className="font-mono text-fg-2">{fmtTokens(totals.tokens)} tok</span>
+                <span className="tabular-nums text-fg-2">{fmtTokens(totals.tokens)} tok</span>
               )}
               {totals.cost > 0 && (
-                <span className="ml-auto font-mono font-medium text-fg">
+                <span className="ml-auto tabular-nums font-medium text-fg">
                   {fmtCost(totals.cost)}
                 </span>
               )}
@@ -466,9 +466,9 @@ export function FleetSidebarPanel({ onClose }: Props) {
               </span>
               <span>· {fmtSubagentStatus(activeSubagent.status)}</span>
               {activeSubagent.turnCount > 0 && (
-                <span className="font-mono">· 第 {activeSubagent.turnCount} 轮</span>
+                <span className="tabular-nums">· 第 {activeSubagent.turnCount} 轮</span>
               )}
-              <span className="ml-auto font-mono text-fg-4">
+              <span className="ml-auto tabular-nums text-fg-4">
                 {activeSubagent.subagentId.slice(0, 8)}
               </span>
             </div>
@@ -518,7 +518,7 @@ export function FleetSidebarPanel({ onClose }: Props) {
               <span>
                 {activeWorkerCall.kind === "summon" ? "显式只读召唤" : "跨 Agent 桥接咨询"} · 实时过程
               </span>
-              <span className="ml-auto font-mono tabular-nums">
+              <span className="ml-auto tabular-nums">
                 {fmtDuration(
                   activeWorkerCall.status === "running"
                     ? Math.max(0, now - activeWorkerCall.startedAt)
@@ -690,7 +690,7 @@ function FleetList({
                       {sub.role || AGENT_META[sub.target]?.label || sub.target}
                     </span>
                     {sub.turnCount > 0 && (
-                      <span className="shrink-0 rounded bg-well px-1.5 py-0.5 font-mono text-meta text-fg-3">
+                      <span className="shrink-0 rounded bg-well px-1.5 py-0.5 tabular-nums text-meta text-fg-3">
                         第 {sub.turnCount} 轮
                       </span>
                     )}
@@ -715,9 +715,9 @@ function FleetList({
                       </span>
                     )}
                     {sub.lastDurationMs != null && sub.lastDurationMs > 0 && (
-                      <span className="font-mono tabular-nums">{fmtDuration(sub.lastDurationMs)}</span>
+                      <span className="tabular-nums">{fmtDuration(sub.lastDurationMs)}</span>
                     )}
-                    <span className="ml-auto font-mono">{fmtTime(sub.updatedAtMs)}</span>
+                    <span className="ml-auto tabular-nums">{fmtTime(sub.updatedAtMs)}</span>
                   </div>
                   {summary && (
                     <div className="truncate text-meta text-fg-3" title={summary}>
@@ -755,7 +755,7 @@ function FleetList({
                     <span className="truncate text-label font-medium text-fg">
                       {AGENT_META[call.targetKind]?.label ?? call.targetKind}
                     </span>
-                    <span className="ml-auto shrink-0 font-mono text-meta tabular-nums text-fg-3">
+                    <span className="ml-auto shrink-0 text-meta tabular-nums text-fg-3">
                       {fmtDuration(dur)}
                     </span>
                   </div>
@@ -874,7 +874,7 @@ function StreamCard({ entry }: { entry: FleetEntry }) {
           <MessageSquareText className="h-[14px] w-[14px] text-fg-3" />
         </span>
         <span className="min-w-0 flex-1 truncate text-label font-medium text-fg">{call.agent}</span>
-        <span className="shrink-0 font-mono text-meta tabular-nums text-fg-3">
+        <span className="shrink-0 text-meta tabular-nums text-fg-3">
           {entry.durationMs != null ? fmtDuration(entry.durationMs) : "—"}
         </span>
         {expanded ? (
@@ -906,7 +906,7 @@ function StreamRow({ entry }: { entry: FleetEntry }) {
           <MessageSquareText className="h-3 w-3 text-fg-4" />
         </span>
         <span className="min-w-0 flex-1 truncate font-medium text-fg-2">{call.agent}</span>
-        <span className="shrink-0 font-mono tabular-nums text-fg-4">
+        <span className="shrink-0 tabular-nums text-fg-4">
           {entry.durationMs != null ? fmtDuration(entry.durationMs) : "—"}
         </span>
         {expanded ? (
@@ -959,7 +959,7 @@ function OtherActiveFold({
             >
               <Database className="h-3 w-3 shrink-0 text-fg-4" />
               <span className="min-w-0 flex-1 truncate text-fg-2">{e.agent}</span>
-              <span className="shrink-0 font-mono tabular-nums text-fg-4">
+              <span className="shrink-0 tabular-nums text-fg-4">
                 {e.run
                   ? fmtDuration(e.run.active ? Math.max(0, now - e.run.started_at) : e.run.duration_ms)
                   : "—"}
@@ -1002,7 +1002,7 @@ function RunCard({
           </span>
           <span className="truncate">{currentStep?.agent || run.run_id.slice(0, 8)}</span>
         </span>
-        <span className="shrink-0 font-mono text-meta tabular-nums text-fg-3">
+        <span className="shrink-0 text-meta tabular-nums text-fg-3">
           {fmtDuration(liveDur)}
         </span>
       </div>
@@ -1011,7 +1011,7 @@ function RunCard({
         {currentStep?.model && (
           <span className="flex items-center gap-1 truncate">
             <Cpu className="h-3 w-3 shrink-0" />
-            <span className="truncate font-mono">{currentStep.model.split("/").pop()}</span>
+            <span className="truncate tabular-nums">{currentStep.model.split("/").pop()}</span>
           </span>
         )}
         {run.steps.length > 1 && (
@@ -1021,10 +1021,10 @@ function RunCard({
           </span>
         )}
         {run.total_tokens > 0 && (
-          <span className="font-mono tabular-nums">{fmtTokens(run.total_tokens)} tok</span>
+          <span className="tabular-nums">{fmtTokens(run.total_tokens)} tok</span>
         )}
         {run.total_cost_usd > 0 && (
-          <span className="flex items-center gap-1 font-mono tabular-nums">
+          <span className="flex items-center gap-1 tabular-nums">
             <Coins className="h-3 w-3 shrink-0" />
             {fmtCost(run.total_cost_usd)}
           </span>
@@ -1046,14 +1046,14 @@ function RunCard({
               ) : (
                 <Wrench className="h-3 w-3 shrink-0 text-fg-3" />
               )}
-              <span className="truncate font-mono">{t.name}</span>
+              <span className="truncate tabular-nums">{t.name}</span>
               {t.summary && (
                 <span className="truncate font-mono text-fg-3">{t.summary}</span>
               )}
             </span>
           ))}
           {activeTools.length > 3 && (
-            <span className="rounded-sm bg-well px-2 py-1 font-mono text-meta text-fg-4">
+            <span className="rounded-sm bg-well px-2 py-1 tabular-nums text-meta text-fg-4">
               +{activeTools.length - 3}
             </span>
           )}
@@ -1092,11 +1092,11 @@ function RunRow({ run, onOpen }: { run: FleetRunSummary; onOpen: (dir: string) =
         </span>
       </span>
       {run.total_cost_usd > 0 && (
-        <span className="shrink-0 font-mono tabular-nums text-fg-4">
+        <span className="shrink-0 tabular-nums text-fg-4">
           {fmtCost(run.total_cost_usd)}
         </span>
       )}
-      <span className="shrink-0 font-mono tabular-nums text-fg-3">
+      <span className="shrink-0 tabular-nums text-fg-3">
         {fmtDuration(run.duration_ms)}
       </span>
     </button>
@@ -1130,10 +1130,10 @@ function RunDetail({
           {fmtDuration(summary.active ? Math.max(0, now - summary.started_at) : summary.duration_ms)}
         </span>
         {summary.total_tokens > 0 && (
-          <span className="font-mono tabular-nums">{fmtTokens(summary.total_tokens)} tok</span>
+          <span className="tabular-nums">{fmtTokens(summary.total_tokens)} tok</span>
         )}
         {summary.total_cost_usd > 0 && (
-          <span className="flex items-center gap-1 font-mono tabular-nums">
+          <span className="flex items-center gap-1 tabular-nums">
             <Coins className="h-3 w-3 text-fg-3" />
             {fmtCost(summary.total_cost_usd)}
           </span>
@@ -1215,7 +1215,7 @@ function StepCard({
   return (
     <div className="tel-card">
       <div className="flex items-center gap-2">
-        <span className="shrink-0 font-mono text-meta tabular-nums text-fg-4">#{index + 1}</span>
+        <span className="shrink-0 text-meta tabular-nums text-fg-4">#{index + 1}</span>
         <StatusDot state={step.status} active={active} />
         <span className="flex min-w-0 flex-1 items-center gap-1 text-label font-medium text-fg">
           <Bot className="h-[13px] w-[13px] shrink-0 text-fg-3" />
@@ -1228,15 +1228,15 @@ function StepCard({
         {step.model && (
           <span className="flex items-center gap-1">
             <Cpu className="h-3 w-3" />
-            <span className="truncate font-mono">{step.model.split("/").pop()}</span>
+            <span className="truncate tabular-nums">{step.model.split("/").pop()}</span>
           </span>
         )}
-        <span className="flex items-center gap-1 font-mono tabular-nums">
+        <span className="flex items-center gap-1 tabular-nums">
           <Clock className="h-3 w-3" />
           {fmtDuration(step.duration_ms)}
         </span>
         {step.tokens > 0 && (
-          <span className="font-mono tabular-nums">{fmtTokens(step.tokens)} tok</span>
+          <span className="tabular-nums">{fmtTokens(step.tokens)} tok</span>
         )}
       </div>
 
@@ -1482,7 +1482,7 @@ function SubagentDetailView({
                   key={`${ev.ts}-${idx}`}
                   className="flex items-start gap-2 rounded bg-well px-2.5 py-1.5 text-meta text-fg-3"
                 >
-                  <span className="shrink-0 font-mono text-fg-4">{fmtTime(ev.ts)}</span>
+                  <span className="shrink-0 tabular-nums text-fg-4">{fmtTime(ev.ts)}</span>
                   <span className="shrink-0 font-medium text-fg-2">{ev.eventType}</span>
                   <span className="min-w-0 flex-1 break-words text-fg-3">
                     {ev.error || ev.message || fmtSubagentStatus(ev.status)}

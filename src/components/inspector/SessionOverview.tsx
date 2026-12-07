@@ -96,7 +96,7 @@ export function SessionOverview() {
 
   return (
     <section className="ov">
-      <div className="space-y-3">
+      <div className="space-y-6">
         <BackgroundTasksStrip />
         <ContextStrip data={contextData} />
         <TokenStrip data={tokenData} />

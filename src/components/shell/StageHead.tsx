@@ -184,7 +184,7 @@ export function StageHead() {
             <Play className="h-3 w-3 fill-current" />
             <span>继续运行</span>
             {wakeupState && wakeupState.pendingInboxCount > 0 && (
-              <span className="rounded bg-warn/20 px-1 font-mono">{wakeupState.pendingInboxCount}</span>
+              <span className="rounded bg-warn/20 px-1 tabular-nums">{wakeupState.pendingInboxCount}</span>
             )}
           </button>
         )}
@@ -212,7 +212,7 @@ export function StageHead() {
             )}
             <span className="hidden md:inline">{autoWakeOn ? "自动唤醒" : "唤醒已停"}</span>
             {wakeupState && wakeupState.pendingInboxCount > 0 && !showResumeWake && (
-              <span className="rounded bg-accent-soft px-1 font-mono text-fg">
+              <span className="rounded bg-accent-soft px-1 tabular-nums text-fg">
                 {wakeupState.pendingInboxCount}
               </span>
             )}

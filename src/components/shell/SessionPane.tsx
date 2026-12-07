@@ -182,7 +182,7 @@ export function SessionPane() {
             return (
               <div
                 className={`px-2 pt-2 ${
-                  agentFilter === "rooms" ? "flex-1 overflow-y-auto" : "max-h-48 shrink-0 overflow-y-auto border-b border-line pb-2"
+                  agentFilter === "rooms" ? "flex-1 overflow-y-auto" : "max-h-48 shrink-0 overflow-y-auto pb-2"
                 }`}
               >
                 <div className="flex items-center justify-between px-2 pb-1 text-meta text-fg-4">
@@ -267,7 +267,7 @@ export function SessionPane() {
         </div>
 
         {/* 底部摘要: 兼容多 Agent 数据源 */}
-        <div className="flex h-10 shrink-0 items-center gap-2 border-t border-line px-4 text-meta text-fg-4">
+        <div className="flex h-10 shrink-0 items-center gap-2 px-4 text-meta text-fg-4">
           <Database className="h-3 w-3 shrink-0" />
           <span className="truncate" title="本地 Agent 会话库 (Pi / Claude Code / Antigravity / Codex)">
             本地 Agent 会话

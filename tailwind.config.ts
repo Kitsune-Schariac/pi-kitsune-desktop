@@ -77,6 +77,7 @@ export default {
         raise: "color-mix(in srgb, var(--raise) calc(<alpha-value> * 100%), transparent)",
         popover: "color-mix(in srgb, var(--popover) calc(<alpha-value> * 100%), transparent)",
         well: "color-mix(in srgb, var(--well) calc(<alpha-value> * 100%), transparent)",
+        sel: "color-mix(in srgb, var(--sel) calc(<alpha-value> * 100%), transparent)",
         hover: "color-mix(in srgb, var(--hover) calc(<alpha-value> * 100%), transparent)",
         line: "color-mix(in srgb, var(--line) calc(<alpha-value> * 100%), transparent)",
         // 浮起表面的外轮廓: 比分隔线更淡, 主要靠阴影出层次, 边缘才显得软

@@ -473,7 +473,7 @@ function TreeRow({
           {entry.name}
         </span>
         {entry.size != null && !git && (
-          <span className="shrink-0 font-mono text-meta tabular-nums text-fg-4 opacity-0 transition-opacity duration-fast ease-out group-hover:opacity-100">
+          <span className="shrink-0 tabular-nums text-meta text-fg-4 opacity-0 transition-opacity duration-fast ease-out group-hover:opacity-100">
             {formatSize(entry.size)}
           </span>
         )}

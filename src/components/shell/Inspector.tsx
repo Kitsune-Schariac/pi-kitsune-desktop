@@ -113,7 +113,7 @@ export function Inspector() {
       disabled: gitReady && !gitIsRepo,
       badge:
         gitReady && gitIsRepo && gitChangeCount > 0 ? (
-          <span className="font-mono text-meta tabular-nums text-fg-4">
+          <span className="tabular-nums text-meta text-fg-4">
             {gitChangeCount}
           </span>
         ) : null,

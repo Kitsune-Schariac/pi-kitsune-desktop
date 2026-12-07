@@ -26,7 +26,7 @@ export function TitleBar() {
   return (
     <header
       data-tauri-drag-region
-      className="flex h-9 shrink-0 select-none items-center gap-3 border-b border-line bg-rail pl-4"
+      className="flex h-9 shrink-0 select-none items-center gap-3 bg-rail pl-4"
     >
       <span className="flex items-center gap-2">
         <img src={logoUrl} alt="" className="h-4 w-4" aria-hidden />
@@ -34,7 +34,7 @@ export function TitleBar() {
           Pi Kitsune
         </span>
         {version && (
-          <span className="font-mono text-meta font-normal text-fg-4">v{version}</span>
+          <span className="text-meta font-normal tabular-nums text-fg-4">v{version}</span>
         )}
       </span>
 

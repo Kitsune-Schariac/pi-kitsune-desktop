@@ -76,7 +76,7 @@ export function BackgroundTasksStrip() {
           <Radio className="h-[13px] w-[13px] text-fg-3" />
           后台任务
         </span>
-        <span className="flex items-center gap-2 font-mono text-meta tabular-nums text-fg-2">
+        <span className="flex items-center gap-2 tabular-nums text-meta text-fg-2">
           {(activeRuns.length > 0 || runningTools.length > 0 || bgSessions.some((s) => s.isStreaming)) && (
             <span className="live-dot" />
           )}
@@ -99,7 +99,7 @@ export function BackgroundTasksStrip() {
               {t.toolName} · {summarizeStep(t)}
             </span>
             {t.startedAt && (
-              <span className="shrink-0 font-mono tabular-nums text-fg-4">
+              <span className="shrink-0 tabular-nums text-fg-4">
                 {fmtMs(Math.max(0, now - t.startedAt))}
               </span>
             )}
@@ -123,10 +123,10 @@ export function BackgroundTasksStrip() {
               <span className="min-w-0 flex-1 truncate text-fg">
                 {label}
                 {step?.active_tools?.[0] ? (
-                  <span className="ml-1 font-mono text-fg-3">· {step.active_tools[0].name}</span>
+                  <span className="ml-1 tabular-nums text-fg-3">· {step.active_tools[0].name}</span>
                 ) : null}
               </span>
-              <span className="shrink-0 font-mono tabular-nums text-fg-4">
+              <span className="shrink-0 tabular-nums text-fg-4">
                 {fmtMs(Math.max(0, now - run.started_at))}
               </span>
               <ArrowUpRight className="h-3 w-3 shrink-0 text-fg-4" />

@@ -24,7 +24,7 @@ export function ContextStrip({ data }: { data: ContextAnalysis }) {
           <Layers className="h-[13px] w-[13px] text-fg-3" />
           上下文窗口
         </span>
-        <span className={`font-mono text-body font-semibold tabular-nums ${pctTone}`}>
+        <span className={`tabular-nums text-body font-semibold  ${pctTone}`}>
           {pct != null ? `${pct}%` : "—"}
         </span>
       </div>
@@ -72,7 +72,7 @@ export function ContextStrip({ data }: { data: ContextAnalysis }) {
       </div>
 
       {data.hasBreakdown && (
-        <div className="mt-3 space-y-1 border-t border-line pt-2">
+        <div className="mt-3 space-y-1">
           {data.segments.map((seg) => (
             <div key={seg.key} className="flex items-center gap-2 text-meta">
               <span
@@ -80,8 +80,8 @@ export function ContextStrip({ data }: { data: ContextAnalysis }) {
                 style={{ background: seg.vizVar }}
               />
               <span className="min-w-0 flex-1 truncate text-fg-2">{seg.label}</span>
-              <span className="font-mono tabular-nums text-fg-3">~{fmtTokens(seg.estTokens)}</span>
-              <span className="w-9 text-right font-mono tabular-nums text-fg-4">
+              <span className="tabular-nums text-fg-3">~{fmtTokens(seg.estTokens)}</span>
+              <span className="w-9 text-right tabular-nums text-fg-4">
                 {seg.shareOfUsed.toFixed(0)}%
               </span>
             </div>

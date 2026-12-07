@@ -2,7 +2,7 @@ import type { CSSProperties, ReactNode } from "react";
 import { Check } from "lucide-react";
 
 // 开关 / 复选框 / 滑杆: 取代散落各处的原生 checkbox 与 range。
-// 选中态用强调色 (--accent, 墨色方案下即日间黑 / 夜间白), 其余灰阶, 尺寸固定。
+// 复选框与滑杆的选中态用强调色; 开关打开用深色墨轨 (强调色只留给发送、运行中、钉住这类真正要看的状态), 尺寸固定。
 
 /** 开关: 设置项的布尔值一律用它 (立即生效的开关语义) */
 export function Switch({
@@ -27,12 +27,12 @@ export function Switch({
       disabled={disabled}
       onClick={() => onChange(!checked)}
       className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-base ease-out disabled:cursor-not-allowed disabled:opacity-40 ${
-        checked ? "bg-accent" : "bg-line-2"
+        checked ? "bg-fg-2" : "bg-line-2"
       } ${className}`}
     >
       <span
         className={`absolute left-[2px] h-4 w-4 rounded-full shadow-sm transition-transform duration-base ease-swift ${
-          checked ? "translate-x-4 bg-on-accent" : "translate-x-0 bg-[var(--switch-thumb,#fff)]"
+          checked ? "translate-x-4 bg-card" : "translate-x-0 bg-[var(--switch-thumb,#fff)]"
         }`}
       />
     </button>

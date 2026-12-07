@@ -117,7 +117,7 @@ export function GitGraphView({
           ]}
         />
         {commits && commits.length > 0 && (
-          <span className="font-mono text-meta tabular-nums text-fg-4">
+          <span className="tabular-nums text-meta text-fg-4">
             {commits.length} 条提交
           </span>
         )}
@@ -242,7 +242,7 @@ function GraphRowItem({
               <RefPill key={`${r.kind}-${r.name}-${i}`} badge={r} />
             ))}
             {commit.refs.length > 4 && (
-              <span className="font-mono text-meta text-fg-4">+{commit.refs.length - 4}</span>
+              <span className="tabular-nums text-meta text-fg-4">+{commit.refs.length - 4}</span>
             )}
             {extraWt.map((wt) => (
               <span

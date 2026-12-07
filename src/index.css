@@ -53,23 +53,27 @@
   --col-w: min(max(calc(100% * var(--col-ratio)), 640px), calc(100% - 64px));
 }
 
-/* ---- 日间: 白 ---- */
+/* ---- 日间: 导航区深一档、会话区浅灰、浮起的卡片纯白 ---- */
 :root,
 [data-base="light"] {
   color-scheme: light;
-  --bg: #ffffff;
-  --rail: #f7f7f7;
-  --pane: #f7f7f7;
+  --bg: #f7f7f7;
+  /* 图标轨与会话栏是同一块导航区, 取同值; 与会话区靠底色分开, 中间不画线 */
+  --rail: #ececec;
+  --pane: #ececec;
   --card: #ffffff;
   --raise: #ffffff;
   --popover: #ffffff;
-  --well: #f4f4f4;
-  --bubble: #f1f1f1;
+  --well: #efefef;
+  --bubble: #ebebeb;
+  /* 选中行、分段控件选中块、图标轨当前项 */
+  --sel: #ffffff;
   --switch-thumb: #ffffff;
   --hover: rgba(0, 0, 0, 0.045);
   --line: rgba(0, 0, 0, 0.08);
   --line-2: rgba(0, 0, 0, 0.14);
-  --edge: rgba(0, 0, 0, 0.055);
+  /* 浮起表面不描外轮廓, 层次交给阴影; 保留 token 让 border-edge 的 1px 占位不变, 布局不抖 */
+  --edge: transparent;
   --fg: #1a1a1a;
   --fg-2: #3d3d3d;
   --fg-3: #6b6b6b;
@@ -90,29 +94,32 @@
   --viz-4: #52525b;
   --viz-5: #7c5cbf;
   --viz-6: #c2593f;
-  /* 阴影: 低透明度 + 大模糊半径 + 负扩散, 边缘晕开而不是一条灰线 */
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04), 0 2px 6px -2px rgba(0, 0, 0, 0.05);
-  --shadow-md: 0 1px 2px rgba(0, 0, 0, 0.03), 0 6px 24px -6px rgba(0, 0, 0, 0.09);
-  --shadow-lg: 0 2px 8px rgba(0, 0, 0, 0.04), 0 20px 48px -12px rgba(0, 0, 0, 0.2);
+  /* 阴影三层叠加: 贴边接触影 (--sc) + 中距环境影 + 远距柔影 (--sa)。只给浮起且能操作的东西用 */
+  --sc: rgba(0, 0, 0, 0.06);
+  --sa: rgba(0, 0, 0, 0.12);
+  --shadow-sm: 0 0.5px 1px var(--sc), 0 1px 4px var(--sc);
+  --shadow-md: 0 1px 2px var(--sc), 0 4px 12px -2px var(--sc), 0 16px 32px -12px var(--sa);
+  --shadow-lg: 0 2px 4px var(--sc), 0 12px 28px -6px var(--sa), 0 32px 64px -16px var(--sa);
   --shadow: var(--shadow-lg);
 }
 
-/* ---- 夜间: 黑 (黑底上阴影看不见, 卡片靠提亮一档 + 描边分层) ---- */
+/* ---- 夜间: 黑底上阴影看不见, 层级全靠明度: 导航 < 会话区 < 卡片 < 弹层, 相邻两档差值不低于 #0a ---- */
 [data-base="dark"] {
   color-scheme: dark;
-  --bg: #000000;
-  --rail: #0b0b0b;
-  --pane: #0b0b0b;
-  --card: #141414;
-  --raise: #141414;
-  --popover: #1a1a1a;
-  --well: #0e0e0e;
-  --bubble: #1d1d1d;
+  --bg: #171717;
+  --rail: #0e0e0e;
+  --pane: #0e0e0e;
+  --card: #212121;
+  --raise: #212121;
+  --popover: #262626;
+  --well: #121212;
+  --bubble: #262626;
+  --sel: #232323;
   --switch-thumb: #9a9a9a;
   --hover: rgba(255, 255, 255, 0.06);
   --line: rgba(255, 255, 255, 0.09);
   --line-2: rgba(255, 255, 255, 0.16);
-  --edge: rgba(255, 255, 255, 0.07);
+  --edge: transparent;
   --fg: #ededed;
   --fg-2: #c2c2c2;
   --fg-3: #8d8d8d;
@@ -133,9 +140,13 @@
   --viz-4: #a1a1aa;
   --viz-5: #a78bfa;
   --viz-6: #e8836b;
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.5), 0 2px 6px -2px rgba(0, 0, 0, 0.5);
-  --shadow-md: 0 1px 2px rgba(0, 0, 0, 0.5), 0 8px 24px -6px rgba(0, 0, 0, 0.7);
-  --shadow-lg: 0 0 0 1px rgba(255, 255, 255, 0.04), 0 24px 56px -12px rgba(0, 0, 0, 0.85);
+  --sc: rgba(0, 0, 0, 0.5);
+  --sa: rgba(0, 0, 0, 0.6);
+  --shadow-sm: 0 0.5px 1px var(--sc), 0 1px 4px var(--sc);
+  --shadow-md: 0 1px 2px var(--sc), 0 4px 12px -2px var(--sc), 0 16px 32px -12px var(--sa);
+  /* 弹层叠在卡片上只差一档明度, 末尾 4% 亮环帮它和卡片分开, 视觉上不构成框线 */
+  --shadow-lg: 0 2px 4px var(--sc), 0 12px 28px -6px var(--sa), 0 32px 64px -16px var(--sa),
+    0 0 0 1px rgba(255, 255, 255, 0.04);
   --shadow: var(--shadow-lg);
 }
 
@@ -210,24 +221,21 @@ body,
    通用原语: 卡片 / 浮层 / 分隔
    ============================================================ */
 @layer components {
-/* 列头: 主界面各列与设置窗两栏统一高度, 底部分隔线横向贯通 */
+/* 列头: 主界面各列与设置窗两栏统一高度; 不画底线, 列头与内容靠留白分组 */
 .bar {
   display: flex;
   flex: none;
   align-items: center;
   height: var(--bar-h);
-  border-bottom: 1px solid var(--line);
 }
 .card {
   background: var(--card);
-  border: 1px solid var(--edge);
   border-radius: 16px;
   box-shadow: var(--shadow-md);
 }
 /* 浮层: 外圆角 14, 内边距 4 → 菜单项圆角 10 (嵌套圆角同心) */
 .popover {
   background: var(--popover);
-  border: 1px solid var(--edge);
   border-radius: 14px;
   box-shadow: var(--shadow-lg);
 }
@@ -260,14 +268,13 @@ body,
 /* ============================================================
    外壳: 图标轨 / 会话列表 / 检查器 (列头一律 --bar-h)
    ============================================================ */
+/* 图标轨与会话栏同为导航区底色, 与会话区靠底色分开, 不画分栏线 */
 .shell-rail {
   background: var(--rail);
-  border-right: 1px solid var(--line);
 }
 .shell-sessions {
   background: var(--pane);
-  border-right: 1px solid var(--line);
-  transition: width 0.32s var(--ease), border-width 0.32s var(--ease);
+  transition: width 0.32s var(--ease);
 }
 
 /* 最近视图分组标题 */
@@ -293,14 +300,14 @@ body,
   background: color-mix(in srgb, var(--fg) 6%, transparent);
 }
 
-/* 会话行选中态: 卡片底 + 小阴影 */
+/* 会话行选中态: 选中底 + 小阴影 */
 .sess-row.sel {
   color: var(--fg);
-  background: var(--card);
-  box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--edge);
+  background: var(--sel);
+  box-shadow: var(--shadow-sm);
 }
 
-/* 图标轨按钮: 36px, 激活 = 卡片底 + 小阴影 + 强调色图标 */
+/* 图标轨按钮: 36px, 激活 = 选中底 + 小阴影 + 强调色图标 */
 .rail-btn {
   position: relative;
   display: grid;
@@ -317,8 +324,8 @@ body,
 }
 .rail-btn.on {
   color: var(--accent);
-  background: var(--card);
-  box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--edge);
+  background: var(--sel);
+  box-shadow: var(--shadow-sm);
 }
 
 /* 检查器: 常驻 flex 列 (左缘拖拽调宽) */
@@ -332,7 +339,6 @@ body,
 .inspector-col {
   position: relative;
   flex: none;
-  border-left: 1px solid var(--line);
   transition: width 0.36s var(--ease);
 }
 
@@ -563,9 +569,7 @@ body,
 .steps {
   overflow: hidden;
   background: var(--card);
-  border: 1px solid var(--edge);
   border-radius: 16px;
-  box-shadow: var(--shadow-sm);
 }
 /* 失败不再整圈描红 (硬): 只靠状态图标与「N 失败」字样标红 */
 .steps-head {
@@ -601,8 +605,8 @@ body,
 .steps-tools {
   min-width: 0;
   overflow: hidden;
-  font-family: var(--f-mono);
   font-size: var(--fs-meta);
+  font-variant-numeric: tabular-nums;
   color: var(--fg-4);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -665,8 +669,9 @@ body,
   gap: 8px;
   height: 32px;
   padding: 0 10px;
-  font-family: var(--f-mono);
   font-size: var(--fs-label);
+  /* 工具名、耗时、+N −M 用界面字体加等宽数字; 只有摘要 (命令 / 路径) 用等宽字 */
+  font-variant-numeric: tabular-nums;
   color: var(--fg-3);
   text-align: left;
 }
@@ -699,6 +704,7 @@ body,
 }
 .step-sum {
   overflow: hidden;
+  font-family: var(--f-mono);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -749,10 +755,8 @@ body,
   align-items: flex-start;
   gap: 10px;
   padding: 12px 16px;
-  border: 1px solid var(--edge);
   border-radius: 16px;
   background: var(--card);
-  box-shadow: var(--shadow-sm);
   font-size: var(--fs-body);
   line-height: 1.6;
   color: var(--fg-2);
@@ -913,13 +917,12 @@ body,
   border-radius: 24px;
   background: var(--card);
   box-shadow: var(--shadow-md);
-  transition: border-color 0.2s var(--ease), box-shadow 0.2s var(--ease);
+  transition: box-shadow 0.2s var(--ease);
   container-type: inline-size;
 }
-/* 聚焦: 不加深描边 (会变成一圈硬线), 只把阴影抬高一档 */
+/* 聚焦: 不描边 (会变成一圈硬线), 只把阴影抬高一档 */
 .composer:focus-within,
 .composer[data-drop="true"] {
-  border-color: var(--line);
   box-shadow: var(--shadow-lg);
 }
 .composer-drop {
@@ -993,7 +996,6 @@ body,
   gap: 8px;
   width: 100%;
   padding: 10px 20px 8px;
-  border-bottom: 1px solid var(--line);
   border-radius: 23px 23px 0 0;
   background: color-mix(in srgb, var(--fg) 3%, transparent);
   font-size: var(--fs-label);
@@ -1033,7 +1035,6 @@ body,
   display: flex;
   align-items: center;
   gap: 8px;
-  font-family: var(--f-mono);
   font-size: var(--fs-lead);
   font-weight: 500;
   color: var(--fg);
@@ -1071,8 +1072,8 @@ body,
   display: flex;
   gap: 14px;
   margin-top: 6px;
-  font-family: var(--f-mono);
   font-size: var(--fs-label);
+  font-variant-numeric: tabular-nums;
   color: var(--fg-3);
 }
 .sd-sec {
@@ -1095,7 +1096,6 @@ body,
 }
 .sd-more {
   margin-left: auto;
-  font-family: var(--f-mono);
   font-size: var(--fs-meta);
   font-weight: 400;
   color: var(--fg-4);
@@ -1158,23 +1158,21 @@ body,
   gap: 8px;
   margin-top: 4px;
 }
+/* 步骤详情操作钮: 幽灵按钮, 不浮起 */
 .sd-action {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 30px;
-  padding: 0 12px;
-  border: 1px solid var(--edge);
+  height: 32px;
+  padding: 0 8px;
   border-radius: 10px;
-  background: var(--card);
-  box-shadow: var(--shadow-sm);
   font-size: var(--fs-label);
   color: var(--fg-2);
-  transition: color 0.15s var(--ease), border-color 0.15s var(--ease);
+  transition: color 0.15s var(--ease), background-color 0.15s var(--ease);
 }
 .sd-action:hover {
   color: var(--fg);
-  border-color: var(--line-2);
+  background: var(--hover);
 }
 .sd-action:disabled {
   opacity: 0.45;
@@ -1186,14 +1184,11 @@ body,
   min-height: 0;
   flex: 1;
   overflow-y: auto;
-  padding: 12px;
+  padding: 16px 20px;
 }
+/* 概览分区不套卡片: 无底色、无描边、无阴影, 分区之间靠 24px 留白分组 */
 .tel-card {
-  padding: 12px 14px;
-  border: 1px solid var(--edge);
-  border-radius: 14px;
-  background: var(--card);
-  box-shadow: var(--shadow-sm);
+  padding: 0;
 }
 .tel-head {
   display: flex;
@@ -1240,8 +1235,8 @@ body,
   align-items: center;
   gap: 8px;
   padding: 3px 0;
-  font-family: var(--f-mono);
   font-size: var(--fs-meta);
+  font-variant-numeric: tabular-nums;
   color: var(--fg-2);
 }
 .ov-bar-k {
@@ -1380,7 +1375,7 @@ body,
   right: 8px;
   opacity: 0;
   background: var(--card);
-  box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--edge);
+  box-shadow: var(--shadow-sm);
 }
 .markdown-body .md-code:hover .md-code-copy,
 .markdown-body .md-code-copy:focus-visible,
@@ -1555,7 +1550,6 @@ input[type="date"]::-webkit-calendar-picker-indicator {
 }
 .setwin-nav {
   background: var(--pane);
-  border-right: 1px solid var(--line);
 }
 .setwin-main {
   background: var(--bg);
@@ -1571,8 +1565,8 @@ input[type="date"]::-webkit-calendar-picker-indicator {
 .setwin-navitem.on,
 .setwin-navitem.on:hover {
   color: var(--fg);
-  background: var(--card);
-  box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--edge);
+  background: var(--sel);
+  box-shadow: var(--shadow-sm);
 }
 .setwin-navitem.on svg {
   color: var(--accent);
