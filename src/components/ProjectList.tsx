@@ -1,10 +1,10 @@
-import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Button, Input } from "./ui";
 import { useProjectsStore, pathEq, type SessionNode, type ProjectNode } from "../store/projects";
 import { useSessionStore, type SessionState } from "../store/session";
 import { useRoomsStore } from "../store/rooms";
 import { useUiStore } from "../store/ui";
-import { normalizeAgentKind, type AgentKind } from "../lib/agent";
+import { AGENT_META, normalizeAgentKind, type AgentKind } from "../lib/agent";
 import { AgentBadge } from "./AgentBadge";
 import { AgentPickerMenu } from "./AgentPickerMenu";
 import {
@@ -12,7 +12,7 @@ import {
   MessageSquare, FolderOpen, X,
 } from "lucide-react";
 import {
-  abbr, hue, isTempProject, parseSessionTs, recentGroupLabel, formatRecentTime,
+  isTempProject, parseSessionTs, recentGroupLabel, formatRecentTime,
 } from "../lib/projectGroups";
 
 export interface MenuItem {
@@ -111,12 +111,13 @@ type FlatHit =
   | { kind: "disk"; p: ProjectNode; s: SessionNode }
   | { kind: "open"; p: ProjectNode; sid: string; s: SessionState };
 
-// 会话行 (树模式 + 拍平模式共用): 单行紧凑 (padding 5px 8px ≈ 27px 高), 无前置图标,
-// 右侧状态三态 (工作中呼吸点 / 完成未读实心圆点 / 默认时间); 选中底色 ≠ 活跃。最近视图
-// 前置项目徽标 (leading), 树模式不传。hover 删除钮绝对定位于右侧状态位之上, 行高零变化
+// 会话行 (树模式 + 拍平模式共用): 32px 单行, 前置 Agent 徽标, 右侧状态三态 (工作中呼吸点 /
+// 完成未读实心圆点 / 默认时间); 选中底色 ≠ 活跃。最近视图在标题后补灰字项目名 (project)。
+// 删除钮叠在状态位上 (index.css .row-tail / .row-act): 悬停或键盘聚焦时互换, 触屏常显, 行高零变化
 function SessionRow({
   title,
   leading,
+  project,
   hint,
   isActive,
   right,
@@ -125,8 +126,10 @@ function SessionRow({
   onContext,
 }: {
   title: string;
-  /** 前置徽标 (最近视图: 项目缩写圆形/圆角标; 项目树不传) */
+  /** 前置徽标 (Agent 标识) */
   leading?: ReactNode;
+  /** 标题后的灰字项目名 (最近视图跨项目平铺时传) */
+  project?: string;
   /** hover 提示 (搜索模式显示所属项目) */
   hint?: string;
   isActive: boolean;
@@ -139,23 +142,38 @@ function SessionRow({
 }) {
   return (
     <div
+      role="button"
+      tabIndex={0}
       className={`sess-row group relative flex cursor-pointer items-center gap-2 rounded-md h-8 px-2 text-body transition duration-fast ease-out ${
         isActive
           ? "sel font-medium"
           : "text-fg-2 hover:bg-hover hover:text-fg"
       }`}
       onClick={onOpen}
+      onKeyDown={(e) => {
+        // 只响应行本身: 焦点在删除钮上时 Enter 走按钮自己的点击
+        if (e.target !== e.currentTarget) return;
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onOpen();
+        }
+      }}
       onContextMenu={(e) => {
         e.preventDefault();
         onContext(e);
       }}
     >
       {leading}
-      <span className="min-w-0 flex-1 truncate group-hover:pr-6" title={hint ?? title}>
+      <span className="row-title min-w-0 flex-1 truncate" title={hint ?? title}>
         {title}
       </span>
-      {/* 右侧状态位: 常驻占位保布局稳定, hover 时淡出让位给删除钮 */}
-      <span className="flex shrink-0 items-center justify-center pl-1 transition-opacity duration-fast ease-out group-hover:opacity-0">
+      {project && (
+        <span className="max-w-[84px] shrink-0 truncate text-label font-normal text-fg-3" title={project}>
+          {project}
+        </span>
+      )}
+      {/* 右侧状态位: 常驻占位保布局稳定, 悬停 / 键盘聚焦时淡出让位给删除钮 */}
+      <span className="row-tail justify-center">
         {right === "spinner" ? (
           // 运行中符号: 呼吸圆点 (全站统一的运行态)
           <span className="live-dot" aria-hidden />
@@ -167,14 +185,14 @@ function SessionRow({
           <span className="text-label tabular-nums text-fg-3">{right}</span>
         )}
       </span>
-      {/* hover 浮现删除钮: 绝对定位在右侧状态位上方, 不进流式布局 */}
       <button
         onClick={(e) => {
           e.stopPropagation();
           onDelete();
         }}
-        className="absolute right-1 top-1/2 -translate-y-1/2 rounded p-1 text-fg-4 opacity-0 transition duration-fast ease-out hover:text-err group-hover:opacity-100"
+        className="row-act row-del"
         title="删除会话"
+        aria-label={`删除会话 ${title}`}
       >
         <Trash2 className="h-3 w-3" />
       </button>
@@ -228,11 +246,11 @@ export function ProjectList({
   const [tempOpen, setTempOpen] = useState(() => localStorage.getItem(TEMP_GROUP_KEY) === "1");
 
   if (!loaded) {
-    return <div className="px-4 py-6 text-body text-fg-4">加载中…</div>;
+    return <div className="px-2 py-6 text-body text-fg-4">加载中…</div>;
   }
   if (error) {
     return (
-      <div className="px-4 py-6 text-body text-fg-2">
+      <div className="px-2 py-6 text-body text-fg-2">
         <p>{error}</p>
         <button onClick={loadProjects} className="mt-2 text-fg underline-offset-2 hover:underline">
           重试
@@ -306,7 +324,7 @@ export function ProjectList({
 
   if (projects.length === 0 && uniqueVirtual.length === 0) {
     return (
-      <div className="px-4 py-6 text-body text-fg-4">
+      <div className="px-2 py-6 text-body text-fg-4">
         {mode === "recent" ? "还没有任何会话。在对话区开始第一段对话即可。" : "暂无项目。在对话区选择项目即可开始。"}
       </div>
     );
@@ -383,7 +401,7 @@ export function ProjectList({
    */
   const renderFlatRow = (
     hit: FlatHit,
-    opts?: { timeMode?: "date" | "recent"; badge?: ReactNode }
+    opts?: { timeMode?: "date" | "recent"; showProject?: boolean }
   ) => {
     const diskHit = hit.kind === "disk" ? hit : null;
     const openHit = hit.kind === "open" ? hit : null;
@@ -404,20 +422,20 @@ export function ProjectList({
               : formatTime(diskHit.s.timestamp)
             : null;
     const agentKind = diskHit ? diskHit.s.agent_kind : openHit!.s.agentKind;
-    const leadingNode = opts?.badge ? (
-      <span className="flex shrink-0 items-center gap-1">
-        {opts.badge}
-        <AgentBadge kind={agentKind} />
-      </span>
-    ) : (
-      <AgentBadge kind={agentKind} />
-    );
+    // 最近视图一行要放标题 + 项目名 + 时间, 再加 Agent 徽标标题只剩五六个字: 按原型不放徽标,
+    // Agent 写进悬停提示; 项目树和搜索结果仍带徽标
+    const showProject = Boolean(opts?.showProject);
     return (
       <SessionRow
         key={diskHit ? diskHit.s.session_path : `open:${openHit!.sid}`}
-        leading={leadingNode}
+        leading={showProject ? undefined : <AgentBadge kind={agentKind} />}
+        project={showProject ? hit.p.display_name : undefined}
         title={title}
-        hint={hit.p.display_name}
+        hint={
+          showProject
+            ? `${title}\n${AGENT_META[normalizeAgentKind(agentKind)].badge} · ${hit.p.display_name}`
+            : hit.p.display_name
+        }
         isActive={isActive}
         right={right}
         onOpen={() => {
@@ -510,10 +528,20 @@ export function ProjectList({
         }}
         className="mb-1"
       >
-        {/* 项目行: hover 按钮绝对定位不参与流式布局 (0b31a75 防行高跳动的延续) */}
+        {/* 项目行: 操作钮绝对定位叠在会话数上, 不参与流式布局 (0b31a75 防行高跳动的延续) */}
         <div
-          className="group relative flex cursor-pointer items-center gap-2 rounded-md h-8 px-2 text-body transition duration-fast ease-out hover:bg-hover hover:text-fg"
+          role="button"
+          tabIndex={0}
+          aria-expanded={p.expanded}
+          className="sess-row group relative flex cursor-pointer items-center gap-2 rounded-md h-8 px-2 text-body transition duration-fast ease-out hover:bg-hover hover:text-fg"
           onClick={() => toggleProject(p.path)}
+          onKeyDown={(e) => {
+            if (e.target !== e.currentTarget) return;
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              toggleProject(p.path);
+            }
+          }}
           onContextMenu={(e) => {
             e.preventDefault();
             const px = e.clientX;
@@ -537,19 +565,18 @@ export function ProjectList({
           ) : (
             <ChevronRight className="h-4 w-4 shrink-0 text-fg-3 transition duration-fast ease-out group-hover:text-fg" />
           )}
-          <FolderOpen className="h-4 w-4 shrink-0 text-fg-3 transition duration-fast ease-out group-hover:text-fg" />
           <span
-            className="min-w-0 flex-1 truncate font-medium text-fg-2 transition duration-fast ease-out group-hover:pr-8 group-hover:text-fg"
+            className="row-title min-w-0 flex-1 truncate font-medium text-fg-2 transition duration-fast ease-out group-hover:text-fg"
             title={p.path}
           >
             {p.display_name}
           </span>
-          {/* 会话计数: hover 淡出让位给操作钮 */}
-          <span className="shrink-0 pr-1 text-label tabular-nums text-fg-4 transition-opacity duration-fast ease-out group-hover:opacity-0">
+          {/* 会话计数: 悬停 / 键盘聚焦时淡出让位给操作钮 */}
+          <span className="row-tail pr-1 text-label tabular-nums text-fg-3">
             {filteredDisk.length + filteredOpen.length}
           </span>
           {/* 浮现操作钮 (绝对定位, 不撑高行) */}
-          <span className="absolute right-2 top-1/2 hidden -translate-y-1/2 items-center gap-1 group-hover:flex">
+          <span className="row-act wide gap-1">
             <button
               onClick={(e) => {
                 e.stopPropagation();
@@ -678,10 +705,11 @@ export function ProjectList({
   const tempEntries = allEntries.filter(({ p }) => isTempProject(p.path, p.display_name));
 
   return (
-    <div className="flex-1 overflow-y-auto px-2 py-1">
+    // 不自带滚动: SessionPane 的列表体把群聊段和这里一起滚
+    <div>
       {/* 搜索模式: 两种视图共用的平铺过滤结果 (不分组) */}
       {searching && (
-        <div className="space-y-1 px-1 py-1">
+        <div className="space-y-1 py-1">
           {flatHits.length === 0 ? (
             <div className="px-3 py-4 text-meta text-fg-4">无匹配会话</div>
           ) : (
@@ -690,7 +718,7 @@ export function ProjectList({
         </div>
       )}
 
-      {/* 最近视图 (design §6): 跨项目按修改时间降序, 今天 / 本周 / 更早分组, 单行 = 徽标 + 标题 + 三态 */}
+      {/* 最近视图 (design §6): 跨项目按修改时间降序, 今天 / 本周 / 更早分组, 单行 = 徽标 + 标题 + 灰字项目名 + 三态 */}
       {!searching && mode === "recent" && (
         <div className="flex flex-col">
           {recentGroups.length === 0 ? (
@@ -699,21 +727,7 @@ export function ProjectList({
             recentGroups.map((g) => (
               <div key={g.label}>
                 <div className="sess-grp">{g.label}</div>
-                {g.items.map((h) =>
-                  renderFlatRow(h, {
-                    timeMode: "recent",
-                    badge: (
-                      <span
-                        className="sess-badge"
-                        // CSS 自定义属性 --h 不在 CSSProperties 类型定义内, 双重断言绕过
-                        style={{ "--h": String(hue(h.p.display_name)) } as unknown as CSSProperties}
-                        aria-hidden
-                      >
-                        {abbr(h.p.display_name)}
-                      </span>
-                    ),
-                  }),
-                )}
+                {g.items.map((h) => renderFlatRow(h, { timeMode: "recent", showProject: true }))}
               </div>
             ))
           )}

@@ -276,11 +276,202 @@ body,
   transition: width 0.32s var(--ease);
 }
 
-/* 最近视图分组标题 */
-.sess-grp {
-  padding: 14px 8px 6px;
-  font-size: var(--fs-meta);
+/* ---- 会话栏 (原型 .side): 顶行搜索 + 新建, 控件行分段 + 筛选, 列表体小标题 ---- */
+/* 搜索框: 无描边浅填充, 聚焦时提亮成选中底 + 焦点环 */
+.side-search {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 12px 0 10px;
+  border-radius: 10px;
   color: var(--fg-4);
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  transition: background-color 150ms linear, box-shadow 150ms linear;
+}
+.side-search:focus-within {
+  background: var(--sel);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+/* 32px 幽灵图标钮 (新建会话、筛选); .sm = 24px (小标题上的新建群聊) */
+.side-ib {
+  position: relative;
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  color: var(--fg-3);
+  transition: background-color 150ms var(--ease), color 150ms var(--ease);
+}
+.side-ib:hover,
+.side-ib[aria-expanded="true"] {
+  background: var(--hover);
+  color: var(--fg);
+}
+.side-ib:disabled {
+  opacity: 0.4;
+}
+.side-ib.sm {
+  width: 24px;
+  height: 24px;
+  border-radius: 8px;
+}
+/* 筛选生效: 按钮右上角 6px 强调色点 */
+.side-fdot {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+/* 列表小标题 (群聊 / 项目) 与最近视图的时间分组标题同一套 */
+.side-sh,
+.sess-grp {
+  display: flex;
+  align-items: center;
+  height: 32px;
+  padding: 8px 4px 0 8px;
+  font-size: var(--fs-label);
+  color: var(--fg-3);
+}
+/* 筛选菜单: 从筛选钮右下角展开, 条目错峰淡入; 关闭只淡出 */
+.filter-menu {
+  position: absolute;
+  top: 40px;
+  right: 8px;
+  z-index: 40;
+  width: 168px;
+  padding: 4px;
+  border-radius: 14px;
+  background: var(--popover);
+  box-shadow: var(--shadow-lg);
+  transform-origin: top right;
+  opacity: 0;
+  transform: scale(0.96) translateY(-4px);
+  pointer-events: none;
+  transition: opacity 100ms linear, transform 160ms var(--ease);
+}
+.filter-menu.open {
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+  transition: opacity 120ms linear, transform 160ms var(--ease);
+}
+.filter-menu-h {
+  padding: 6px 10px 4px;
+  font-size: var(--fs-meta);
+  color: var(--fg-3);
+}
+.filter-menu [role="menuitemradio"] {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 10px;
+  font-size: var(--fs-body);
+  color: var(--fg-2);
+  opacity: 0;
+  transition: opacity 100ms linear, background-color 150ms var(--ease);
+}
+.filter-menu.open [role="menuitemradio"] {
+  opacity: 1;
+  transition: opacity 120ms linear calc(40ms + var(--i) * 20ms), background-color 150ms var(--ease);
+}
+.filter-menu [role="menuitemradio"]:hover,
+.filter-menu [role="menuitemradio"]:focus-visible {
+  background: var(--hover);
+  color: var(--fg);
+  outline: 0;
+}
+.filter-menu [role="menuitemradio"] svg {
+  color: var(--accent);
+  visibility: hidden;
+}
+.filter-menu [role="menuitemradio"][aria-checked="true"] svg {
+  visibility: visible;
+}
+/* 行右侧: 状态位 (.row-tail: 时间 / 运行点 / 未读点 / 会话数) 与操作钮 (.row-act) 叠在同一处。
+   有鼠标时操作钮平时隐藏, 悬停或键盘聚焦到行内时互换; 触屏 (hover: none) 操作钮常显并排在状态位后面 */
+.row-tail {
+  display: flex;
+  flex: none;
+  min-width: 20px;
+  align-items: center;
+  justify-content: flex-end;
+  padding-left: 4px;
+  transition: opacity 150ms var(--ease);
+}
+.row-act {
+  display: flex;
+  flex: none;
+  align-items: center;
+  transition: opacity 150ms var(--ease);
+}
+.row-del {
+  display: grid;
+  place-items: center;
+  padding: 4px;
+  border-radius: 8px;
+  color: var(--fg-4);
+  transition: opacity 150ms var(--ease), color 150ms var(--ease);
+}
+.row-del:hover {
+  color: var(--err);
+}
+.side-sh-act {
+  transition: opacity 150ms var(--ease), background-color 150ms var(--ease), color 150ms var(--ease);
+}
+@media (hover: hover) {
+  .row-act {
+    position: absolute;
+    top: 50%;
+    right: 4px;
+    transform: translateY(-50%);
+    opacity: 0;
+    pointer-events: none;
+  }
+  .row-act.wide {
+    right: 8px;
+  }
+  .sess-row:is(:hover, :focus-visible, :has(:focus-visible)) > .row-act {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .sess-row:is(:hover, :focus-visible, :has(:focus-visible)) > .row-tail {
+    opacity: 0;
+  }
+  /* 项目行的两个操作钮比会话数宽, 标题让出位置 (原 group-hover:pr-8) */
+  .sess-row:is(:hover, :focus-visible, :has(:focus-visible)) > .row-title:has(~ .row-act.wide) {
+    padding-right: 32px;
+  }
+  .side-sh-act {
+    opacity: 0;
+  }
+  .side-sh:hover .side-sh-act,
+  .side-sh-act:focus-visible {
+    opacity: 1;
+  }
+}
+/* 分段控件的滑动选中底 (ui/Segmented): left / width 由组件按选中项设置, 切换时 transform 补间 */
+.seg-pill {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 3px;
+  border-radius: 7px;
+  background: var(--sel);
+  box-shadow: var(--shadow-sm);
+  opacity: 0;
+  transform-origin: left center;
+  transition: transform 220ms var(--ease);
+  pointer-events: none;
 }
 
 /* 项目徽标: 两字缩写, 中性灰阶 */
@@ -685,6 +876,17 @@ main[data-dock="pinned"] .toasts {
   }
   .toasts {
     transition: none;
+  }
+  .filter-menu,
+  .filter-menu.open,
+  .filter-menu [role="menuitemradio"],
+  .filter-menu.open [role="menuitemradio"] {
+    transform: none !important;
+    transition: opacity 150ms linear !important;
+  }
+  /* 分段选中底: 组件里已跳过 FLIP, 这里兜底去掉过渡 */
+  .seg-pill {
+    transition: none !important;
   }
 }
 
