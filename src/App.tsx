@@ -5,11 +5,11 @@ import { Timeline } from "./components/timeline/Timeline";
 import { InputBar } from "./components/InputBar";
 import { EmptyState } from "./components/EmptyState";
 import { ChaosLoader } from "./components/ChaosLoader";
-import { TitleBar } from "./components/TitleBar";
 import { Rail } from "./components/shell/Rail";
 import { SessionPane } from "./components/shell/SessionPane";
 import { StageHead } from "./components/shell/StageHead";
 import { Inspector } from "./components/shell/Inspector";
+import { WindowControls } from "./components/shell/WindowControls";
 import { RoomStageHead } from "./components/rooms/RoomStageHead";
 import { RoomTimeline } from "./components/rooms/RoomTimeline";
 import { RoomInputBar } from "./components/rooms/RoomInputBar";
@@ -26,7 +26,7 @@ import { useRoomsStore } from "./store/rooms";
 import { useGitStore } from "./store/git";
 import { useFleetStore } from "./store/fleet";
 import { useUiStore } from "./store/ui";
-import { X } from "lucide-react";
+import { PanelRightClose } from "lucide-react";
 
 export type PanelKind = "skills" | "packages" | "settings" | null;
 
@@ -83,7 +83,7 @@ export default function App() {
     clearStep();
   }, [activeSessionId, activeRoomId, clearStep]);
 
-  // ToolCallCard / 后台任务联动 → fleet store panelRequest 递增 → 打开检查器「代理」页签
+  // ToolCallCard / 后台任务联动 → fleet store panelRequest 递增 → 展开收纳卡片的「代理」页签 (程序触发, 不抢焦点)
   const fleetPanelRequest = useFleetStore((s) => s.panelRequest);
   useEffect(() => {
     if (fleetPanelRequest > 0) {
@@ -105,94 +105,98 @@ export default function App() {
 
   return (
     <>
-      <div id="app-root" className="fixed inset-0 z-10 flex flex-col overflow-hidden text-fg">
-        {/* 自绘标题栏: 拖拽区 + 品牌 + 窗口控制 */}
-        <TitleBar />
-        {/* 内容行 (框架 C): 图标轨 | 会话列表 | 主区 | 检查器 */}
-        <div className="relative flex min-h-0 flex-1">
-          <Rail onOpenPanel={setPanel} onOpenSettings={openSettings} />
-          <SessionPane />
-          {/* 主区: 底色用 --bg */}
-          <main className="relative flex min-w-0 flex-1 flex-col bg-bg">
-            {activeRoom ? (
-              <>
-                <RoomStageHead meta={activeRoom} />
-                <RoomTimeline meta={activeRoom} inputBarH={inputBarH} />
-                <RoomInputBar meta={activeRoom} onHeightChange={setInputBarH} />
-              </>
-            ) : isSwitching ? (
+      {/* 外壳 (框架 C): 图标轨 | 会话列表 | 主区; 原独立标题栏并进各列 48px 顶行 (都可拖动窗口),
+          窗口三键是压在所有覆盖层之上的独立一层; 检查器收进主区右上角的收纳卡片 */}
+      <div id="app-root" className="fixed inset-0 z-10 flex overflow-hidden text-fg">
+        <Rail onOpenPanel={setPanel} onOpenSettings={openSettings} />
+        <SessionPane />
+        {/* 主区: 底色用 --bg; data-dock / --dock-w 由收纳卡片写入, 驱动让位与通知条位移 */}
+        <main className="relative flex min-w-0 flex-1 flex-col bg-bg">
+          {activeRoom ? (
+            <>
+              <RoomStageHead meta={activeRoom} />
+              <RoomTimeline meta={activeRoom} inputBarH={inputBarH} />
+              <RoomInputBar meta={activeRoom} onHeightChange={setInputBarH} />
+            </>
+          ) : isSwitching ? (
+            <>
+              {/* 切换中 / 空状态也要有顶行: 窗口靠它拖动 */}
+              <div className="top-row" data-tauri-drag-region="deep" />
               <div className="flex flex-1 items-center justify-center">
                 <ChaosLoader />
               </div>
-            ) : active ? (
-              <>
-                <StageHead />
-                {/* 错误提示放头部下方: 悬浮输入框会盖住底部区域, 放底部看不见 */}
-                {active.error && (
-                  <div className="shrink-0 bg-[color-mix(in_srgb,var(--err)_8%,var(--bg))] px-5 py-2 text-body text-err">
-                    {active.error}
-                  </div>
-                )}
-                <Timeline inputBarH={inputBarH} />
-                <InputBar
-                  emptyProject={emptyProject}
-                  onEmptyProjectChange={setEmptyProject}
-                  onHeightChange={setInputBarH}
-                  onOpenPanel={setPanel}
-                />
-              </>
-            ) : (
-              <>
-                <EmptyState />
-                <InputBar
-                  emptyProject={emptyProject}
-                  onEmptyProjectChange={setEmptyProject}
-                  onHeightChange={setInputBarH}
-                  onOpenPanel={setPanel}
-                />
-              </>
-            )}
-            {/* 扩展 notify 通知条: 挂进主区 (StageHead 下方右上), 不遮输入卡 —
-                详情与合并规则见 NotificationToasts */}
-            {notifications.length > 0 && (
-              <NotificationToasts notifications={notifications} onDismiss={dismissNotification} />
-            )}
-          </main>
-          {/* 检查器: 有活动会话或群聊房间才渲染 */}
-          {(active || activeRoom) && <Inspector />}
-
-          {/* 设置视图与 Skill / Package 抽屉挂在内容行里 (absolute inset-0 只铺满标题栏以下):
-              挂在 #app-root 上会连标题栏一起盖住 —— 窗口三键和拖拽区随之消失, 设置页里没法最小化 / 关窗 */}
-          {/* 设置: 全屏视图 (与抽屉并存, 不冲突); initialSection 供 Rail 快捷入口定位 */}
-          {panel === "settings" && (
-            <SettingsWindow onClose={() => setPanel(null)} initialSection={settingsSection} />
+            </>
+          ) : active ? (
+            <>
+              <StageHead />
+              {/* 错误提示放头部下方: 悬浮输入框会盖住底部区域, 放底部看不见 */}
+              {active.error && (
+                <div className="shrink-0 bg-[color-mix(in_srgb,var(--err)_8%,var(--bg))] px-5 py-2 text-body text-err">
+                  {active.error}
+                </div>
+              )}
+              <Timeline inputBarH={inputBarH} />
+              <InputBar
+                emptyProject={emptyProject}
+                onEmptyProjectChange={setEmptyProject}
+                onHeightChange={setInputBarH}
+                onOpenPanel={setPanel}
+              />
+            </>
+          ) : (
+            <>
+              <div className="top-row" data-tauri-drag-region="deep" />
+              <EmptyState />
+              <InputBar
+                emptyProject={emptyProject}
+                onEmptyProjectChange={setEmptyProject}
+                onHeightChange={setInputBarH}
+                onOpenPanel={setPanel}
+              />
+            </>
           )}
+          {/* 扩展 notify 通知条: 挂进主区右上 (顶行下方), 卡片展开时整体让到卡片左边 —
+              详情与合并规则见 NotificationToasts */}
+          {notifications.length > 0 && (
+            <NotificationToasts notifications={notifications} onDismiss={dismissNotification} />
+          )}
+          {/* 收纳卡片: 有活动会话或群聊才挂 (外壳常驻, 页签内容只在展开时挂载) */}
+          {(active || activeRoom) && <Inspector />}
+        </main>
 
-          {/* Skill / Package 抽屉: settings 走全屏视图, 不进抽屉, 否则多出空白抽屉 */}
-          {(panel === "skills" || panel === "packages") && (
-            <div className="absolute inset-0 z-40 flex justify-end bg-black/10">
-              <div className="flex h-full w-[380px] flex-col bg-pane shadow-lg view-in-soft">
-                <div className="bar justify-between pl-5 pr-3">
-                  <span className="text-lead font-semibold text-fg">
-                    {panel === "skills" ? "Skill 管理" : "pi Package"}
-                  </span>
-                  <button
-                    onClick={() => setPanel(null)}
-                    className="grid h-8 w-8 place-items-center rounded-md text-fg-4 transition-colors duration-fast ease-out hover:bg-hover hover:text-fg"
-                    title="关闭"
-                    aria-label="关闭"
-                  >
-                    <X className="h-4 w-4" />
-                  </button>
-                </div>
-                <div className="flex-1 overflow-y-auto">
-                  {panel === "skills" && <SkillsPanel />}
-                  {panel === "packages" && <PackagesPanel />}
-                </div>
+        {/* 设置视图与 Skill / Package 抽屉: absolute inset-0 盖住整个外壳。窗口三键是更高一层,
+            所以覆盖层不用再避开顶部; 约束改为: 覆盖层的标题行右侧留出 140px 给三键,
+            且标题行带 data-tauri-drag-region="deep", 打开设置时窗口照样能拖 */}
+        {/* 设置: 全屏视图 (与抽屉并存, 不冲突); initialSection 供 Rail 快捷入口定位 */}
+        {panel === "settings" && (
+          <SettingsWindow onClose={() => setPanel(null)} initialSection={settingsSection} />
+        )}
+
+        {/* Skill / Package 抽屉: settings 走全屏视图, 不进抽屉, 否则多出空白抽屉 */}
+        {(panel === "skills" || panel === "packages") && (
+          <div className="absolute inset-0 z-40 flex justify-end bg-black/10">
+            <div className="flex h-full w-[380px] flex-col bg-pane shadow-lg view-in-soft">
+              <div className="bar justify-between pl-5 pr-[140px]" data-tauri-drag-region="deep">
+                <span className="text-lead font-semibold text-fg">
+                  {panel === "skills" ? "Skill 管理" : "pi Package"}
+                </span>
+                {/* 收起图标而不是 X: 这一行右侧紧挨窗口三键, 两个 X 并排容易把关抽屉点成关窗 */}
+                <button
+                  onClick={() => setPanel(null)}
+                  className="grid h-8 w-8 place-items-center rounded-md text-fg-4 transition-colors duration-fast ease-out hover:bg-hover hover:text-fg"
+                  title="收起"
+                  aria-label="收起"
+                >
+                  <PanelRightClose className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="flex-1 overflow-y-auto">
+                {panel === "skills" && <SkillsPanel />}
+                {panel === "packages" && <PackagesPanel />}
               </div>
             </div>
-          )}
-        </div>
+          </div>
+        )}
 
         {/* 统一工具权限审批弹窗 (Claude Code / ACP 共用, FIFO; 引导提问已统一迁入输入卡上方 GuidedPromptCard) */}
         {active && active.permissionRequests.length > 0 && (
@@ -202,6 +206,9 @@ export default function App() {
             onDeny={(id) => void respondPermission(activeSessionId!, id, false)}
           />
         )}
+
+        {/* 窗口三键 (z-60): 压在设置窗、抽屉、弹窗之上; 文件查看器 (z-70) 仍盖住它, 与改前一致 */}
+        <WindowControls />
 
         {/* 程序内文件查看器: 会话里点开的文本文件, 由 ui.viewer 驱动 */}
         <FileViewer />

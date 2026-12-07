@@ -144,12 +144,12 @@ export function GitSidebarPanel({ cwd, onClose }: Props) {
     if (detail?.kind !== "commit") clearShow();
   }, [detail]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Esc 优先级: confirm 弹层 → diff/commit 返回上级
+  // Esc 优先级: confirm 弹层 → diff/commit 返回上级。真的消化了才 preventDefault, 收纳卡片见到就不收起
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
-      if (confirm) { setConfirm(null); return; }
-      if (detail) { setDetail(null); }
+      if (confirm) { setConfirm(null); e.preventDefault(); return; }
+      if (detail) { setDetail(null); e.preventDefault(); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);

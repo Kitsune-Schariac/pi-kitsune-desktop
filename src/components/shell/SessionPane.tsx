@@ -97,7 +97,8 @@ export function SessionPane() {
       {/* 内层锁死展开宽度: 收起动画压缩外框时内容不跟着变形 (只被裁切) */}
       <div className="flex h-full flex-col" style={{ width }}>
         {/* 列头: 与主区 / 检查器同高 (--bar-h), 底线横向贯通 */}
-        <div className="bar gap-2 px-3">
+        {/* 顶行与主区顶行同为 48px, 空白处可拖动窗口 (搜索框、按钮自动排除) */}
+        <div className="bar gap-2 px-3" data-tauri-drag-region="deep">
           <label className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md border border-edge bg-card pl-3 pr-2 text-fg-4 shadow-sm transition duration-fast ease-out focus-within:border-line-2 focus-within:shadow-[var(--shadow-sm),0_0_0_3px_var(--accent-soft)]">
             <Search className="h-[14px] w-[14px] shrink-0" />
             <input

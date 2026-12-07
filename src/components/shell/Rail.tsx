@@ -1,13 +1,21 @@
+import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import {
   MessagesSquare, Sparkles, Package, ChartNoAxesColumn, Settings2,
 } from "lucide-react";
 import { useUiStore } from "../../store/ui";
 import type { SettingsSection } from "../settings/SettingsWindow";
 
+// logo 用 new URL 走 Vite 资产解析: 本项目没有 vite/client 类型声明文件,
+// import "*.svg" 的写法会被 tsc (noUnusedLocals / 缺模块声明) 拒绝
+const logoUrl = new URL("../../assets/logo.svg", import.meta.url).href;
+
 /**
  * 图标轨 (框架 C 第一列): 会话开关会话列表, Skill / Package 开抽屉,
  * 统计 / 设置直接打开设置窗的对应分区。
  * 激活态 = 选中底 + 小阴影 (见 index.css .rail-btn)。
+ * 顶部 48px logo 区与各列顶行同高, 同时是窗口拖动区; 版本号放在 logo 的悬停提示里
+ * (自绘壳没有系统边框, 应用版本无处可见; 从 Rust 端 app_version 取, 与 tauri.conf.json 同步)。
  */
 export function Rail({
   onOpenPanel,
@@ -18,13 +26,31 @@ export function Rail({
 }) {
   const paneOpen = useUiStore((s) => s.paneOpen);
   const togglePane = useUiStore((s) => s.togglePane);
+  const [version, setVersion] = useState<string | null>(null);
+
+  useEffect(() => {
+    invoke<string>("app_version")
+      .then(setVersion)
+      .catch(() => setVersion(null));
+  }, []);
+
+  const brand = version ? `Pi Kitsune v${version}` : "Pi Kitsune";
 
   return (
     <nav
-      // 上内边距 6px: 36px 的首个按钮正好居中在 48px 列头那条线上, 与旁边列头横向对齐
-      className="shell-rail flex w-[52px] shrink-0 flex-col items-center gap-1 pb-2 pt-[6px]"
+      className="shell-rail flex w-[52px] shrink-0 flex-col items-center gap-1 pb-2"
       aria-label="主导航"
     >
+      {/* logo 不是按钮: 整块可拖动窗口、双击最大化 */}
+      <div
+        data-tauri-drag-region="deep"
+        className="grid h-12 w-full shrink-0 select-none place-items-center"
+        title={brand}
+        aria-label={brand}
+        role="img"
+      >
+        <img src={logoUrl} alt="" className="h-[18px] w-[18px]" aria-hidden />
+      </div>
       <button
         className={`rail-btn ${paneOpen ? "on" : ""}`}
         onClick={togglePane}

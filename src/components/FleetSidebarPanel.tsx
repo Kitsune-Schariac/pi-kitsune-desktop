@@ -223,13 +223,16 @@ export function FleetSidebarPanel({ onClose }: Props) {
     }
   }, [view, openRunDetail, closeRunDetail]);
 
+  // Esc 返回上一级; 真的返回了才 preventDefault, 收纳卡片见到就不收起
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       if (view.kind === "subsession") {
         setView({ kind: "run", dir: view.dir });
+        e.preventDefault();
       } else if (view.kind === "run" || view.kind === "worker" || view.kind === "subagent") {
         setView({ kind: "fleet" });
+        e.preventDefault();
       }
     };
     window.addEventListener("keydown", onKey);

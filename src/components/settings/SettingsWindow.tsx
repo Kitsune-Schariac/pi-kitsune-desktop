@@ -47,7 +47,7 @@ export function SettingsWindow({
     <div data-overlay className="setwin absolute inset-0 z-50 flex view-in">
       {/* 导航列: 窗口 < 1280 收成 64px 图标栏, 说明文字靠 title 提示 */}
       <aside className="setwin-nav flex w-16 shrink-0 flex-col xl:w-56">
-        <div className="bar justify-center px-3 xl:justify-between xl:pl-5">
+        <div className="bar justify-center px-3 xl:justify-between xl:pl-5" data-tauri-drag-region="deep">
           <span className="hidden text-lead font-semibold text-fg xl:inline">设置</span>
           <button
             onClick={onClose}
@@ -83,7 +83,7 @@ export function SettingsWindow({
       </aside>
 
       <div className="setwin-main flex min-w-0 flex-1 flex-col">
-        <header className="bar gap-3 px-8">
+        <header className="bar gap-3 pl-8 pr-[140px]" data-tauri-drag-region="deep">
           <h2 className="text-lead font-semibold text-fg">{current.title}</h2>
           <span className="truncate text-label text-fg-4">{current.desc}</span>
         </header>

@@ -210,7 +210,7 @@ export function NotificationToasts({
 
   return (
     <div
-      className="pointer-events-none absolute right-4 top-16 z-40 flex w-[340px] max-w-[calc(100%-32px)] flex-col gap-2"
+      className="toasts pointer-events-none absolute right-4 top-[60px] z-40 flex w-[340px] max-w-[calc(100%-32px)] flex-col gap-2"
     >
       {/* 计时器与卡片分离: 折叠未渲染的组也要按时到期, 否则数据会永远留在 store 里 */}
       {groups.map((g) => (

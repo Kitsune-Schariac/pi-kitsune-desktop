@@ -209,11 +209,13 @@ export function FilesSidebarPanel({ cwd }: { cwd?: string }) {
       });
   }, [cwd, trimmedQuery, allFiles, searchLoading]);
 
-  // Esc 返回文件树 (当顶层 FileViewer 弹窗开着时不抢占 Esc)
+  // Esc 返回文件树 (当顶层 FileViewer 弹窗开着时不抢占 Esc); 返回后 preventDefault, 收纳卡片见到就不收起
   useEffect(() => {
     if (view.kind !== "preview" || viewerOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setView({ kind: "tree" });
+      if (e.key !== "Escape") return;
+      setView({ kind: "tree" });
+      e.preventDefault();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);

@@ -44,8 +44,7 @@
   --ease: cubic-bezier(0.32, 0.72, 0, 1);
   --ease-in: cubic-bezier(0.16, 1, 0.3, 1);
 
-  /* 统一高度: 标题栏 / 列头 (会话列表、主区、检查器、设置窗两栏) */
-  --title-h: 36px;
+  /* 统一高度: 各列顶行 (图标轨 logo 区、会话列表、主区、设置窗两栏), 原独立标题栏已并进来 */
   --bar-h: 48px;
 
   /* 会话列宽: 取主区宽的 60%, 窄窗下不低于 640, 且两侧各留 32 */
@@ -328,18 +327,365 @@ body,
   box-shadow: var(--shadow-sm);
 }
 
-/* 检查器: 常驻 flex 列 (左缘拖拽调宽) */
-.inspector {
+/* ============================================================
+   顶行: 原独立标题栏并进各列 48px 顶行。整行可拖动窗口 (data-tauri-drag-region="deep",
+   按钮与输入框自动排除), 右侧 140px 留给压在最上层的窗口三键 (shell/WindowControls)
+   ============================================================ */
+.top-row {
+  position: relative;
+  /* 收纳卡片 (z-30) 从入口下方长出, 入口必须压在卡片之上 */
+  z-index: 35;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  height: var(--bar-h);
+  padding: 0 140px 0 24px;
+}
+.top-title {
+  flex: none;
+  max-width: 50%;
+  margin: 0;
+  overflow: hidden;
+  font-size: var(--fs-lead);
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--fg);
+}
+/* 完整路径: 空间不够时先于目录名截断 */
+.top-path {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--f-mono);
+  font-size: var(--fs-label);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--fg-3);
+}
+
+/* 收纳入口: 唯一常驻在顶行的浮起控件, 显示会话状态 (空闲 / 运行中 / 需处理) */
+.dock-face {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  margin-left: auto;
+  padding: 0 8px 0 12px;
+  border-radius: 10px;
+  background: var(--card);
+  box-shadow: var(--shadow-sm);
+  font-size: var(--fs-label);
+  color: var(--fg-2);
+  white-space: nowrap;
+  transition: color 0.15s var(--ease);
+}
+.dock-face:hover {
+  color: var(--fg);
+}
+.dock-face svg {
+  color: var(--fg-3);
+  transition: color 0.15s var(--ease);
+}
+.dock-face[aria-expanded="true"] svg {
+  color: var(--accent);
+}
+.dock-face-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--fg-4);
+}
+.dock-face-dot.attention {
+  background: var(--warn);
+}
+
+/* ============================================================
+   右上角收纳卡片 (原检查器列, shell/Inspector)
+   - 底面 (.dock-bg) 与内容 (.dock-pnl) 分两层: 内容跟着缩放会把文字压扁, 所以底面负责从入口
+     「长出来」, 内容在底面长到九成后再错峰淡入; 收起时内容先消失, 不会溢出变小的底面
+   - 只动 transform / opacity; 全是 CSS 过渡, 中途切换 data-open 时从当前计算值反向补间
+   - --ctf (收起态起点: 入口矩形内缩 4px) 由组件按入口与卡片的实际矩形算好写在 .dock 上
+   ============================================================ */
+.dock {
+  position: absolute;
+  top: var(--dock-top, 52px);
+  right: 8px;
+  bottom: 8px;
+  z-index: 30;
+  width: min(var(--dock-w, 380px), calc(100% - 16px));
+  pointer-events: none;
+}
+.dock[data-open] {
+  pointer-events: auto;
+}
+.dock-bg {
+  position: absolute;
+  inset: 0;
+  border-radius: 16px;
+  background: var(--card);
+  box-shadow: var(--shadow-lg);
+  transform-origin: 0 0;
+  transform: var(--ctf);
+  opacity: 0;
+  /* 收起: 先等内容淡出 40ms 再缩回入口, 缩到一半时淡出 */
+  transition: transform 280ms var(--ease) 40ms, opacity 100ms linear 100ms;
+}
+.dock[data-open] .dock-bg {
+  transform: none;
+  opacity: 1;
+  /* 展开: 一开始就不透明 (半透明的底面会透出底下的字) */
+  transition: transform 320ms var(--ease), opacity 0ms;
+}
+/* 钉住后卡片成了布局的一部分, 阴影降一档, 不再像浮在对话上 */
+main[data-dock="pinned"] .dock-bg {
+  box-shadow: var(--shadow-md);
+}
+.dock-pnl {
+  position: absolute;
+  inset: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  min-height: 0;
-  background: var(--pane);
+  border-radius: 16px;
+  opacity: 0;
+  transform: translateY(-4px);
+  transition: opacity 60ms linear, transform 60ms linear;
 }
-.inspector-col {
+.dock[data-open] .dock-pnl {
+  opacity: 1;
+  transform: none;
+  transition: opacity 160ms linear 120ms, transform 220ms var(--ease) 120ms;
+}
+/* 页签条、正文、提示行、底栏依次淡入 (--i 为序号, 间隔 20ms) */
+.dock-pnl .stg {
+  opacity: 0;
+  transition: opacity 60ms linear;
+}
+.dock[data-open] .dock-pnl .stg {
+  opacity: 1;
+  transition: opacity 160ms linear calc(130ms + var(--i, 0) * 20ms);
+}
+/* 完全收起时改起点矩形不做过渡 (调窗口大小后下次展开不会从旧位置飞过来) */
+.dock.nt,
+.dock.nt * {
+  transition: none !important;
+}
+
+.dock-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  padding: 12px 12px 4px;
+}
+.dock-pin {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  color: var(--fg-3);
+  transition: color 0.15s var(--ease), background-color 0.15s var(--ease);
+}
+.dock-pin:hover {
+  color: var(--fg);
+  background: var(--hover);
+}
+.dock-pin[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.dock-pin[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: default;
+}
+.dock-pin[aria-disabled="true"]:hover {
+  color: var(--fg-3);
+  background: transparent;
+}
+.dock-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+/* 概览与步骤详情滚到底时渐隐, 不在卡片边缘硬截断 (Git / 文件 / 代理页签底部有操作区, 不加) */
+.dock-body > .ov,
+.dock-body > .sd {
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent);
+}
+
+/* 提示行: 写租约、继续运行、停止全部子代理, 按条件出现 */
+.dock-alert {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px 0;
+}
+.dock-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  height: 28px;
+  font-size: var(--fs-label);
+}
+.dock-note.warn {
+  color: var(--warn);
+}
+.dock-act {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: var(--fs-label);
+  font-weight: 500;
+  transition: background-color 0.15s var(--ease);
+}
+.dock-act.warn {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+}
+.dock-act.warn:hover {
+  background: color-mix(in srgb, var(--warn) 20%, transparent);
+}
+.dock-act.err {
+  color: var(--err);
+  background: color-mix(in srgb, var(--err) 10%, transparent);
+}
+.dock-act.err:hover {
+  background: color-mix(in srgb, var(--err) 18%, transparent);
+}
+
+/* 底栏一行: 会话开关 + 关闭会话 / 删除群聊 (原型验证过三行太挤) */
+.dock-foot {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px 8px;
+}
+.dock-sw {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 10px;
+  font-size: var(--fs-label);
+  color: var(--fg-2);
+  white-space: nowrap;
+  transition: color 0.15s var(--ease), background-color 0.15s var(--ease);
+}
+.dock-sw:hover {
+  color: var(--fg);
+  background: var(--hover);
+}
+.dock-sw svg {
+  color: var(--fg-3);
+}
+.dock-sw.end {
+  margin-left: auto;
+  color: var(--fg-3);
+}
+.dock-sw.err,
+.dock-sw.err svg {
+  color: var(--err);
+}
+.dock-count {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  font-size: var(--fs-meta);
+  color: var(--fg);
+}
+/* 底栏小号开关: 打开用深色墨轨, 强调色只留给发送、运行中、钉住 */
+.dock-tg {
   position: relative;
   flex: none;
-  transition: width 0.36s var(--ease);
+  width: 28px;
+  height: 16px;
+  border-radius: 9999px;
+  background: var(--line-2);
+  transition: background-color 0.15s var(--ease);
+}
+.dock-tg::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--switch-thumb);
+  box-shadow: var(--shadow-sm);
+  transition: transform 0.2s var(--ease), background-color 0.15s var(--ease);
+}
+.dock-sw[aria-checked="true"] .dock-tg {
+  background: var(--fg-2);
+}
+.dock-sw[aria-checked="true"] .dock-tg::after {
+  transform: translateX(12px);
+  background: var(--card);
+}
+
+/* 左缘宽度拖拽手柄 (热区跨卡片边缘内外各 4px) */
+.dock-resize {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -4px;
+  z-index: 1;
+  width: 8px;
+  cursor: col-resize;
+}
+
+/* 钉住: 对话列、输入卡、「回到最新」让出卡片宽 (输入卡与回到最新原本就让出 8px 滚动条槽) */
+main[data-dock="pinned"] .chat-scroll {
+  margin-right: calc(var(--dock-w) + 16px);
+}
+main[data-dock="pinned"] .composer-wrap,
+main[data-dock="pinned"] .chat-jump-layer {
+  right: calc(var(--dock-w) + 24px);
+}
+
+/* 通知条: 卡片展开时整体让到卡片左边, 只动 transform */
+.toasts {
+  transition: transform 320ms var(--ease);
+}
+main[data-dock="float"] .toasts,
+main[data-dock="pinned"] .toasts {
+  transform: translateX(calc(-1 * (var(--dock-w) + 8px)));
+}
+
+/* 减弱动态效果: 去掉缩放与位移, 只留约 150ms 的淡入淡出 (盖过全局「过渡压到近零」那条) */
+@media (prefers-reduced-motion: reduce) {
+  .dock-bg,
+  .dock[data-open] .dock-bg {
+    transform: none !important;
+    transition: opacity 150ms linear !important;
+  }
+  .dock-pnl,
+  .dock[data-open] .dock-pnl,
+  .dock-pnl .stg,
+  .dock[data-open] .dock-pnl .stg {
+    transform: none !important;
+    transition: opacity 150ms linear !important;
+  }
+  .toasts {
+    transition: none;
+  }
 }
 
 /* ============================================================

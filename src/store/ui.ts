@@ -1,5 +1,6 @@
 // 纯 UI 状态 store (design §3.2): 外壳的展开 / 页签 / 选中步, 与数据 store 分离。
-// 持久化: paneOpen / listMode 落 localStorage; inspectorOpen 不持久化 (每次启动默认展开),
+// 持久化: paneOpen / listMode / dockPinned 落 localStorage; inspectorOpen (右上角收纳卡片展开)
+// 不持久化, 启动初值跟随钉住偏好: 钉住过的用户启动即以固定一栏展开, 没钉过的默认收起。
 // selectedStepId 随会话切换清空。
 import { create } from "zustand";
 import type { AgentKind } from "../lib/agent";
@@ -7,6 +8,7 @@ import type { AgentKind } from "../lib/agent";
 const PANE_OPEN_KEY = "kitsune.paneOpen";
 const LEGACY_SIDEBAR_COLLAPSED_KEY = "kitsune.sidebarCollapsed";
 const LIST_MODE_KEY = "kitsune.listMode";
+const DOCK_PINNED_KEY = "kitsune.dockPinned";
 
 export type InspectorTab = "overview" | "files" | "git" | "agents";
 export type SessionListMode = "recent" | "projects";
@@ -26,6 +28,14 @@ function readPaneOpen(): boolean {
   return true;
 }
 
+function readDockPinned(): boolean {
+  try {
+    return localStorage.getItem(DOCK_PINNED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
 function readListMode(): SessionListMode {
   // 默认「最近」(design §6): 新用户先看到跨项目时间线; 存过「项目」的用户保持原选择
   return localStorage.getItem(LIST_MODE_KEY) === "projects" ? "projects" : "recent";
@@ -38,8 +48,12 @@ interface UiStore {
   listMode: SessionListMode;
   /** 侧栏 Agent 过滤胶囊 (不持久化, 启动默认全部) */
   agentFilter: AgentFilter;
-  /** 检查器展开 (不持久化, 启动默认展开) */
+  /** 收纳卡片展开 (不持久化, 启动初值 = dockPinned) */
   inspectorOpen: boolean;
+  /** 收纳卡片钉住成固定一栏 (持久化 kitsune.dockPinned) */
+  dockPinned: boolean;
+  /** 本次展开要不要把焦点移进卡片: 只有点入口置真, 卡片消费后复位; 点步骤、代理事件这类程序触发的展开不抢焦点 */
+  focusDockOnOpen: boolean;
   inspectorTab: InspectorTab;
   /** 检查器选中的步骤条目 id (ChatEntry.id); 切会话时清空 */
   selectedStepId: string | null;
@@ -48,7 +62,9 @@ interface UiStore {
   togglePane: () => void;
   setListMode: (mode: SessionListMode) => void;
   setAgentFilter: (filter: AgentFilter) => void;
-  setInspectorOpen: (open: boolean) => void;
+  setInspectorOpen: (open: boolean, opts?: { focus?: boolean }) => void;
+  toggleDockPinned: () => void;
+  consumeDockFocus: () => void;
   setInspectorTab: (tab: InspectorTab) => void;
   /** 选中步骤 + 切详情页签 + 打开检查器 */
   openStep: (id: string) => void;
@@ -61,11 +77,15 @@ interface UiStore {
   closeViewer: () => void;
 }
 
+const initialDockPinned = readDockPinned();
+
 export const useUiStore = create<UiStore>((set) => ({
   paneOpen: readPaneOpen(),
   listMode: readListMode(),
   agentFilter: "all",
-  inspectorOpen: true,
+  inspectorOpen: initialDockPinned,
+  dockPinned: initialDockPinned,
+  focusDockOnOpen: false,
   inspectorTab: "overview",
   selectedStepId: null,
   locateStepSeq: 0,
@@ -93,11 +113,23 @@ export const useUiStore = create<UiStore>((set) => ({
 
   setAgentFilter: (agentFilter) => set({ agentFilter }),
 
-  setInspectorOpen: (open) => set({ inspectorOpen: open }),
+  setInspectorOpen: (open, opts) =>
+    set({ inspectorOpen: open, focusDockOnOpen: Boolean(open && opts?.focus) }),
+  toggleDockPinned: () =>
+    set((s) => {
+      const next = !s.dockPinned;
+      try {
+        localStorage.setItem(DOCK_PINNED_KEY, next ? "1" : "0");
+      } catch {
+        /* ignore */
+      }
+      return { dockPinned: next };
+    }),
+  consumeDockFocus: () => set({ focusDockOnOpen: false }),
   setInspectorTab: (tab) => set({ inspectorTab: tab }),
 
   openStep: (id) =>
-    set({ selectedStepId: id, inspectorTab: "overview", inspectorOpen: true }),
+    set({ selectedStepId: id, inspectorTab: "overview", inspectorOpen: true, focusDockOnOpen: false }),
 
   clearStep: () => set({ selectedStepId: null }),
 
