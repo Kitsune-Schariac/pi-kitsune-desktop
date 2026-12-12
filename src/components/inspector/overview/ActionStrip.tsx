@@ -1,3 +1,4 @@
+import { shortThinkingLabel } from "../../../store/agentModels";
 import { useState } from "react";
 import { AlertCircle, ChevronDown, ChevronRight, Wrench } from "lucide-react";
 import { formatDuration } from "../../../lib/timeline";
@@ -105,13 +106,13 @@ export function ActionStrip({
 
       {/* 模型胶囊行 */}
       <div className="mt-2 flex flex-wrap items-center gap-1 text-meta">
-        <span className="truncate rounded-sm bg-well px-2 py-1 tabular-nums text-fg-2" title={model ? `${model.provider}/${model.id}` : ""}>
-          {model ? model.id : "—"}
-        </span>
+        {model && <span className="truncate rounded-sm bg-well px-2 py-1 tabular-nums text-fg-2" title={`${model.provider}/${model.id}`}>
+          {model.id}
+        </span>}
         {model?.provider && (
           <span className="rounded-sm bg-well px-2 py-1 text-fg-3">{model.provider}</span>
         )}
-        <span className="rounded-sm bg-well px-2 py-1 text-fg-3">思考 {thinkingLevel || "medium"}</span>
+        <span className="rounded-sm bg-well px-2 py-1 text-fg-3">思考 {shortThinkingLabel(thinkingLevel || "medium")}</span>
       </div>
 
       {/* 可折叠单工具 Top 分布 */}

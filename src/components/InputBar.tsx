@@ -1,4 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { shortThinkingLabel } from "../store/agentModels";
+import { EmptyState } from "./EmptyState";
+import { open as chooseDirectory } from "@tauri-apps/plugin-dialog";
+import { useLayoutEffect, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useSessionStore } from "../store/session";
@@ -52,7 +55,7 @@ function MiniSelect({ label, icon: Icon, value, options, onChange, disabled, ope
         title={label}
       >
         <Icon className="h-[14px] w-[14px]" />
-        <span className="composer-meta-label max-w-[90px] truncate">{value}</span>
+        <span className="composer-meta-label max-w-[90px] truncate">{shortThinkingLabel(value)}</span>
         <ChevronDown className="cv h-3 w-3" />
       </button>
       {openSel && (
@@ -65,7 +68,7 @@ function MiniSelect({ label, icon: Icon, value, options, onChange, disabled, ope
                 opt === value ? "font-medium text-fg" : "text-fg-2"
               }`}
             >
-              {opt}
+              {shortThinkingLabel(opt)}
             </button>
           ))}
           {options.length === 0 && (
@@ -182,11 +185,15 @@ const TEXTAREA_MAX_HEIGHT = 12 * 20 + 16;
 const CTX_RING_C = 2 * Math.PI * 6;
 
 export function InputBar({
+  creating,
+  onCreatingChange,
   emptyProject,
   onEmptyProjectChange,
   onHeightChange,
   onOpenPanel,
 }: {
+  creating: boolean;
+  onCreatingChange: (creating: boolean) => void;
   emptyProject: string;
   // 空状态项目 chip 的切换回调 (仅无活跃会话时显示该 chip)
   onEmptyProjectChange?: (p: string) => void;
@@ -208,6 +215,7 @@ export function InputBar({
   // 系统文件拖进窗口时为 true: 输入卡盖上放置提示层 (拖放落在窗口任意位置都并入引用)
   const [dragOver, setDragOver] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const homeTop = useRef<number | null>(null);
   const cardRef = useRef<HTMLDivElement>(null);
   const projectWrapRef = useRef<HTMLDivElement>(null);
   const refsWrapRef = useRef<HTMLDivElement>(null);
@@ -266,6 +274,7 @@ export function InputBar({
       if (e.key !== "Escape") return;
       if (projectOpen) {
         e.preventDefault();
+        textareaRef.current?.focus();
         setProjectOpen(false);
       }
       if (ctxOpen) {
@@ -309,6 +318,27 @@ export function InputBar({
 
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
 
+  // 只在首页提交时记录起点，窗口缩放和普通切换不触发过渡。
+  useLayoutEffect(() => {
+    const card = cardRef.current;
+    if (!activeSessionId || !card || homeTop.current === null) return;
+    const dy = homeTop.current - card.getBoundingClientRect().top;
+    homeTop.current = null;
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const motion = card.animate(reduced ? [{ opacity: 0.5 }, { opacity: 1 }] : [
+      { transform: "translateY(" + dy + "px)" }, { transform: "translateY(0)" },
+    ], { duration: reduced ? 150 : 300, easing: "cubic-bezier(.32,.72,0,1)" });
+    textareaRef.current?.focus({ preventScroll: true });
+    return () => motion.cancel();
+  }, [activeSessionId]);
+
+  useEffect(() => {
+    if (projectOpen) {
+      const menu = projectWrapRef.current?.querySelector<HTMLElement>(".popover");
+      menu?.querySelector<HTMLElement>("button")?.focus({ preventScroll: true });
+    }
+  }, [projectOpen]);
+
   // 进入会话或切换会话后收起空状态项目弹层并清除未发出的显式召唤目标
   useEffect(() => {
     if (activeSessionId) setProjectOpen(false);
@@ -324,6 +354,18 @@ export function InputBar({
     [agents, active],
   );
   const isStreaming = active?.isStreaming ?? false;
+  // 只看本轮，避免长会话每次流式刷新都扫描完整历史。
+  let steps = 0;
+  let runningTool = "";
+  if (active && isStreaming) {
+    for (let i = active.entries.length - 1; i >= 0; i--) {
+      const entry = active.entries[i];
+      if (entry.role === "user") break;
+      if (entry.kind !== "tool") continue;
+      steps++;
+      if (!runningTool && entry.status === "running") runningTool = entry.toolName ?? "";
+    }
+  }
   const contextUsage = active?.contextUsage ?? null;
   const turnStats = active?.turnStats ?? null;
   const sampleSpeed = useSessionStore((s) => s.sampleSpeed);
@@ -479,20 +521,28 @@ export function InputBar({
   const handleSend = async (mode: "prompt" | "steer" | "followUp" = "prompt") => {
     // 只带引用不打字也能发 (贴张截图直接回车是粘贴图片最常见的用法)
     if (!text.trim() && refs.length === 0) return;
-    if (!activeSessionId) {
+    if (creating) return;
+    let targetId = activeSessionId;
+    if (!targetId) {
       if (mode !== "prompt") {
         showHint("请先打开一个会话再发送");
         return;
       }
       if (!emptyProject) {
-        showHint("请先在上方选择项目");
+        setProjectOpen(true);
         return;
       }
+      onCreatingChange(true);
+      homeTop.current = cardRef.current?.getBoundingClientRect().top ?? null;
       try {
-        await startSession(emptyProject, { agentKind: lastAgent });
+        // await 后闭包中的 activeSessionId 仍为空，首条消息必须绑定返回的 ID。
+        targetId = await startSession(emptyProject, { agentKind: lastAgent });
       } catch (e) {
-        console.error("自动新建会话失败", e);
+        homeTop.current = null;
+        showHint("新建会话失败，请检查项目目录或 Agent 配置");
         return;
+      } finally {
+        onCreatingChange(false);
       }
     }
     // 组装发送载荷: 路径类引用 → [引用文件: path] 标记段; 内联类 → 标记+内容; 图像 → images 字段
@@ -515,11 +565,11 @@ export function InputBar({
       return;
     }
     const images = parts.images.length ? parts.images : undefined;
-    if (mode === "steer") await sendSteer(activeSessionId!, full, images);
-    else if (mode === "followUp") await sendFollowUp(activeSessionId!, full, images);
-    else await sendPrompt(activeSessionId!, full, images);
     setText("");
     setRefs([]);
+    if (mode === "steer") await sendSteer(targetId, full, images);
+    else if (mode === "followUp") await sendFollowUp(targetId, full, images);
+    else await sendPrompt(targetId, full, images);
     textareaRef.current?.focus({ preventScroll: true });
   };
 
@@ -655,7 +705,7 @@ export function InputBar({
       case "new": {
         // 新建会话: 当前项目 (活跃会话 cwd 优先, 空状态用选择器值); 无项目给提示
         const cwd = active?.cwd || emptyProject;
-        if (!cwd) { showHint("请先在上方选择项目"); return false; }
+        if (!cwd) { setProjectOpen(true); return false; }
         try { await startSession(cwd, { agentKind: lastAgent }); return true; }
         catch (e) { showHint(`新建会话失败: ${e}`); return false; }
       }
@@ -812,8 +862,12 @@ export function InputBar({
 
   return (
     // 悬浮输入卡容器: 居中定位与渐隐由 .composer-wrap 承担; .composer-dock 统一包裹上方悬浮卡片与输入卡
-    <div className="composer-wrap">
+    <div className="composer-wrap" data-home={!activeSessionId || undefined}>
       <div ref={cardRef} className="composer-dock">
+        {!activeSessionId && <EmptyState selected={emptyProject} onSelect={(path) => {
+          onEmptyProjectChange?.(path);
+          textareaRef.current?.focus();
+        }} />}
         {activePlan && activePlan.items.length > 0 && activeSessionId && (
           <TodoPlanCard
             plan={activePlan}
@@ -829,6 +883,13 @@ export function InputBar({
             onSubmit={(response) => void respondUserPrompt(activeSessionId, activePrompt.id, response)}
             onCancel={() => void respondUserPrompt(activeSessionId, activePrompt.id, { action: "cancel" })}
           />
+        )}
+        {isStreaming && steps > 0 && (
+          <div role="status" className="flex items-center gap-2 px-3 text-label text-fg-3">
+            <span className="live-dot" />
+            <span className="truncate">{runningTool ? "正在执行 " + runningTool : "正在回复"}</span>
+            <span className="shrink-0">· 本轮 {steps} 步</span>
+          </div>
         )}
         <div className="composer" data-drop={dragOver || undefined}>
         {/* 拖入文件的放置提示: 盖满输入卡, 不拦截事件 (放置由 Tauri 原生事件接收, 与 DOM 无关) */}
@@ -958,6 +1019,8 @@ export function InputBar({
         </div>
 
         <textarea
+          readOnly={creating}
+          aria-label="输入消息"
           ref={textareaRef}
           value={text}
           onChange={handleChange}
@@ -965,7 +1028,6 @@ export function InputBar({
           onKeyUp={handleKeyUp}
           onMouseUp={handleCursorMove}
           onPaste={handlePaste}
-          // 占位只说当前状态; 快捷键说明挪进引用 / 命令 / 发送 / 中止钮的悬停提示, 行为不变
           placeholder={
             summonTarget
               ? `向 ${AGENT_META[summonTarget]?.label ?? summonTarget} 发起只读召唤`
@@ -973,14 +1035,15 @@ export function InputBar({
                 ? caps.steer
                   ? "运行中，可以补充指导"
                   : "Agent 正在运行"
-                : "输入消息"
+                : "输入消息，@ 引用文件，/ 使用命令"
           }
-          rows={2}
+          rows={1}
           className="max-h-[256px] w-full resize-none overflow-y-auto bg-transparent px-5 pb-1 pt-4 text-lead leading-relaxed text-fg outline-none placeholder:text-fg-4"
         />
 
         {/* 工具行: 左 = 项目 chip (仅空状态) / 引用 / 命令; 右 = 上下文用量 / 模型 / 思考 / 发送。
             状态区 shrink-0 不折行, 窄宽下由 @container 收窄次要标签 (见 index.css) */}
+        {creating && !active && <p role="status" className="px-5 text-label text-fg-3">正在创建会话…</p>}
         {hint && <p className="px-5 text-right text-label text-warn">{hint}</p>}
         <div className="flex items-center justify-between gap-2 px-3 pb-2">
           {/* 左下: 项目 / 引用 / 命令入口 (不设 overflow-hidden, 否则向上弹出的选择列表与引用面板会被裁切) */}
@@ -1006,15 +1069,24 @@ export function InputBar({
                   <ChevronDown className="cv h-3 w-3" />
                 </button>
                 {projectOpen && (
-                  <div className="popover absolute bottom-full left-0 z-50 mb-2 max-h-64 w-60 overflow-auto p-1 view-in-soft">
-                    {projects.length === 0 ? (
-                      <div className="px-3 py-2 text-label text-fg-4">暂无项目</div>
-                    ) : (
-                      projects.map((p) => (
+                  <div className="popover absolute bottom-full left-0 z-50 mb-2 max-h-[min(32vh,256px)] w-60 overflow-auto p-1 view-in-soft">
+                    <button className="flex h-8 w-full items-center rounded-md px-3 text-body hover:bg-hover"
+                      onClick={async () => {
+                        setProjectOpen(false);
+                        try {
+                          const dir = await chooseDirectory({ directory: true, multiple: false, title: "选择项目目录" });
+                          if (dir) onEmptyProjectChange?.(dir);
+                        } catch {
+                          showHint("无法打开目录选择器");
+                        }
+                        textareaRef.current?.focus();
+                      }}>打开本地目录…</button>
+                    {projects.filter((p) => !p.removed).map((p) => (
                         <button
                           key={p.path}
                           onClick={() => {
                             onEmptyProjectChange?.(p.path);
+                            textareaRef.current?.focus();
                             setProjectOpen(false);
                           }}
                           className={`flex h-8 w-full items-center truncate rounded-md px-3 text-left text-body transition duration-fast ease-out hover:bg-hover ${
@@ -1024,8 +1096,7 @@ export function InputBar({
                         >
                           {p.display_name}
                         </button>
-                      ))
-                    )}
+                    ))}
                   </div>
                 )}
               </div>
@@ -1072,7 +1143,7 @@ export function InputBar({
             {/* 上下文用量: 14px 圆环 + 百分比; 窄宽下 (@container) 只留圆环。
                 圆环不做过渡: 每轮才变一次, 而且 stroke-dasharray 不在「只动 transform / opacity」之内 */}
             <div
-              className="flex h-8 items-center gap-2 px-2 text-label tabular-nums text-fg-3"
+              className="composer-context flex h-8 items-center gap-2 px-2 text-label tabular-nums text-fg-3"
               title={cuText ? `上下文 ${cuText} tokens` : "暂无上下文统计"}
             >
               <svg viewBox="0 0 16 16" className="h-[14px] w-[14px] shrink-0 -rotate-90" aria-hidden>
@@ -1095,7 +1166,7 @@ export function InputBar({
             </div>
 
             {/* 模型选择: 仅当当前 Agent 支持热切模型时展示 */}
-            {caps.hotModelSwitch && (
+            {active && caps.hotModelSwitch && (
               <ModelPicker
                 provider={selProvider}
                 model={currentModel}
@@ -1107,9 +1178,9 @@ export function InputBar({
                 openRef={modelSelectOpen}
               />
             )}
-            {caps.thinkingLevel && (
+            {active && caps.thinkingLevel && (
               <MiniSelect
-                label="Thinking"
+                label="思考强度"
                 icon={Brain}
                 value={thinkingLevel}
                 options={availableThinkingLevels}
@@ -1148,7 +1219,7 @@ export function InputBar({
             ) : (
               <button
                 onClick={() => handleSend("prompt")}
-                disabled={!text.trim() && refs.length === 0}
+                disabled={creating || (!text.trim() && refs.length === 0)}
                 data-ready={Boolean(text.trim() || refs.length > 0)}
                 className="composer-send"
                 title={summonTarget ? `只读召唤 ${AGENT_META[summonTarget]?.label ?? summonTarget}（Enter）` : "发送（Enter）"}

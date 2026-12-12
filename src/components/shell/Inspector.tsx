@@ -8,7 +8,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
-import { Activity, Bot, FolderTree, GitBranch, PanelRight, Pin } from "lucide-react";
+import { Activity, Bot, FolderTree, GitBranch, PanelRight, Pin, X } from "lucide-react";
 import { useSessionStore } from "../../store/session";
 import { useGitStore } from "../../store/git";
 import { useFleetStore, parseSessionUuid } from "../../store/fleet";
@@ -46,7 +46,7 @@ export function DockFace({ status }: { status: DockStatus }) {
       onClick={() => setInspectorOpen(!open, { focus: true })}
     >
       {status === "running" ? <span className="live-dot" /> : <span className={`dock-face-dot ${status}`} />}
-      <span>{STATUS_LABEL[status]}</span>
+      <span>{open ? "返回对话" : status === "idle" ? "会话面板" : STATUS_LABEL[status]}</span>
       <PanelRight className="h-4 w-4" />
     </button>
   );
@@ -97,7 +97,7 @@ function playFlip(before: { el: HTMLElement; left: number }[]) {
  * 右上角收纳卡片 (原检查器列): 概览 / 文件 / Git / 代理四个页签 + 会话操作底栏。
  * - 外壳常驻挂载 (有活动会话或群聊时), 这样才有收起态可以从入口「长出来」; 页签内容只在展开时挂载,
  *   收起动画结束后卸载 (代理页签的计时与预算轮询随之停止, 与改前「收起即卸载」一致)
- * - 呈现: 浮在对话上 (float) 或钉住成固定一栏 (pinned, 对话列与输入卡让位); 对话区剩余宽度不足 480 时钉住暂时失效
+ * - 呈现: 浮在对话上 (float) 或固定面板，下次启动时自动展开 (pinned, 对话列与输入卡让位); 对话区剩余宽度不足 480 时钉住暂时失效
  * - 状态写回 main 元素: data-dock="closed|float|pinned" 与 --dock-w / --dock-top, 让位与通知条位移走 CSS
  * - 动画只动 transform / opacity: 底面 (.dock-bg) 从入口缩放长出, 内容 (.dock-pnl) 在底面长到九成后错峰淡入
  */
@@ -188,9 +188,10 @@ export function Inspector() {
   const asideRef = useRef<HTMLElement>(null);
   const bgRef = useRef<HTMLDivElement>(null);
   const [mainW, setMainW] = useState(0);
-  // 卡片实际宽: 拖出来的宽度, 但不超过主区 (两侧各留 8)
-  const dockW = mainW > 0 ? Math.min(width, mainW - 16) : width;
-  const canPin = mainW - dockW - 16 >= 480;
+  // 双栏至少保留 480px 对话宽度，极窄时改为带返回入口的独立面板。
+  const chatReserve = 480 + 16;
+  const canPin = mainW >= chatReserve + 300;
+  const dockW = canPin ? Math.min(width, mainW - chatReserve) : Math.max(0, mainW - 16);
   const mode: "closed" | "float" | "pinned" = !open ? "closed" : pinned && canPin ? "pinned" : "float";
 
   // 页签内容挂载: 展开立即挂, 收起等底面淡出结束再卸 (渲染期同步置真, 展开首帧就有内容)
@@ -272,6 +273,7 @@ export function Inspector() {
       prev !== null && prev !== mode && (prev === "pinned" || mode === "pinned") && !dragging && !resizingRef.current;
     const before = flip ? measureFlip(main) : null;
     main.dataset.dock = mode;
+    main.toggleAttribute("data-split", open && canPin);
     main.style.setProperty("--dock-w", `${dockW}px`);
     lastModeRef.current = mode;
     if (before) playFlip(before);
@@ -283,6 +285,7 @@ export function Inspector() {
     return () => {
       if (!main) return;
       delete main.dataset.dock;
+      main.removeAttribute("data-split");
       main.style.removeProperty("--dock-w");
       main.style.removeProperty("--dock-top");
     };
@@ -379,8 +382,8 @@ export function Inspector() {
       ? "窗口太窄，暂时浮在对话上（点击取消钉住）"
       : "窗口太窄，暂时浮在对话上"
     : pinned
-      ? "取消钉住，浮在对话上"
-      : "钉住成固定一栏";
+      ? "取消固定，按 Esc 可收起"
+      : "固定面板，下次启动时自动展开";
 
   return (
     <aside
@@ -425,6 +428,9 @@ export function Inspector() {
             }}
           >
             <Pin className="h-4 w-4" />
+          </button>
+          <button className="dock-pin" aria-label="关闭会话面板" onClick={() => useUiStore.getState().setInspectorOpen(false)}>
+            <X className="h-4 w-4" />
           </button>
         </div>
 

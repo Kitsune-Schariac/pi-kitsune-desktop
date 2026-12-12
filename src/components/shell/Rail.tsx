@@ -18,9 +18,11 @@ const logoUrl = new URL("../../assets/logo.svg", import.meta.url).href;
  * (自绘壳没有系统边框, 应用版本无处可见; 从 Rust 端 app_version 取, 与 tauri.conf.json 同步)。
  */
 export function Rail({
+  yieldPane,
   onOpenPanel,
   onOpenSettings,
 }: {
+  yieldPane: boolean;
   onOpenPanel: (kind: "skills" | "packages") => void;
   onOpenSettings: (section: SettingsSection) => void;
 }) {
@@ -49,14 +51,17 @@ export function Rail({
         aria-label={brand}
         role="img"
       >
-        <img src={logoUrl} alt="" className="h-[18px] w-[18px]" aria-hidden />
+        <img src={logoUrl} alt="" className="h-8 w-8" aria-hidden />
       </div>
       <button
-        className={`rail-btn ${paneOpen ? "on" : ""}`}
-        onClick={togglePane}
-        title="会话"
+        className={`rail-btn ${paneOpen && !yieldPane ? "on" : ""}`}
+        onClick={() => {
+          if (yieldPane) useUiStore.getState().setInspectorOpen(false);
+          if (!yieldPane || !paneOpen) togglePane();
+        }}
+        title={paneOpen && !yieldPane ? "收起会话列表" : "展开会话列表"}
         aria-label="会话"
-        aria-pressed={paneOpen}
+        aria-pressed={paneOpen && !yieldPane}
       >
         <MessagesSquare className="h-[18px] w-[18px]" />
       </button>

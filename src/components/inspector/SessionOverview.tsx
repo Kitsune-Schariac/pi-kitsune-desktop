@@ -98,19 +98,19 @@ export function SessionOverview() {
     <section className="ov">
       <div className="space-y-6">
         <BackgroundTasksStrip />
-        <ContextStrip data={contextData} />
-        <TokenStrip data={tokenData} />
-        <CostStrip
+        {contextUsage && <ContextStrip data={contextData} />}
+        {tokenData.hasData && <TokenStrip data={tokenData} />}
+        {costData.hasCost && <CostStrip
           data={costData}
           turns={tokenStats?.userMessages ?? 0}
           totalMessages={tokenStats?.totalMessages ?? 0}
-        />
-        <ActionStrip
+        />}
+        {actionData.totalTools > 0 && <ActionStrip
           data={actionData}
           model={currentModel}
           thinkingLevel={thinkingLevel}
           speed={turnStats?.speed ?? null}
-        />
+        />}
       </div>
 
       <p className="ov-hint">

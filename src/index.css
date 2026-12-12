@@ -75,8 +75,8 @@
   --edge: transparent;
   --fg: #1a1a1a;
   --fg-2: #3d3d3d;
-  --fg-3: #6b6b6b;
-  --fg-4: #9b9b9b;
+  --fg-3: #575757;
+  --fg-4: #606060;
   --accent: #1a1a1a;
   --accent-2: #4a4a4a;
   --accent-soft: rgba(0, 0, 0, 0.06);
@@ -121,8 +121,8 @@
   --edge: transparent;
   --fg: #ededed;
   --fg-2: #c2c2c2;
-  --fg-3: #8d8d8d;
-  --fg-4: #646464;
+  --fg-3: #bcbcbc;
+  --fg-4: #aaa;
   --accent: #ededed;
   --accent-2: #b5b5b5;
   --accent-soft: rgba(255, 255, 255, 0.08);
@@ -273,7 +273,7 @@ body,
 }
 .shell-sessions {
   background: var(--pane);
-  transition: width 0.32s var(--ease);
+  max-width: max(200px, calc(100% - 464px));
 }
 
 /* ---- 会话栏 (原型 .side): 顶行搜索 + 新建, 控件行分段 + 筛选, 列表体小标题 ---- */
@@ -423,7 +423,7 @@ body,
   transition: opacity 150ms var(--ease), color 150ms var(--ease);
 }
 .row-del:hover {
-  color: var(--err);
+  color: var(--fg);
 }
 .side-sh-act {
   transition: opacity 150ms var(--ease), background-color 150ms var(--ease), color 150ms var(--ease);
@@ -490,11 +490,10 @@ body,
   background: color-mix(in srgb, var(--fg) 6%, transparent);
 }
 
-/* 会话行选中态: 选中底 + 小阴影 */
+/* 会话行选中态只用底色区分。 */
 .sess-row.sel {
   color: var(--fg);
   background: var(--sel);
-  box-shadow: var(--shadow-sm);
 }
 
 /* 图标轨按钮: 36px, 激活 = 选中底 + 小阴影 + 强调色图标 */
@@ -534,7 +533,8 @@ body,
   padding: 0 140px 0 24px;
 }
 .top-title {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 50%;
   margin: 0;
   overflow: hidden;
@@ -843,11 +843,14 @@ main[data-dock="pinned"] .dock-bg {
 }
 
 /* 钉住: 对话列、输入卡、「回到最新」让出卡片宽 (输入卡与回到最新原本就让出 8px 滚动条槽) */
-main[data-dock="pinned"] .chat-scroll {
+main[data-dock="float"]:not([data-split]) :is(.composer-wrap, .chat-scroll, .chat-jump-layer) {
+  visibility: hidden;
+}
+main[data-split] .chat-scroll {
   margin-right: calc(var(--dock-w) + 16px);
 }
-main[data-dock="pinned"] .composer-wrap,
-main[data-dock="pinned"] .chat-jump-layer {
+main[data-split] .composer-wrap,
+main[data-split] .chat-jump-layer {
   right: calc(var(--dock-w) + 24px);
 }
 
@@ -1397,32 +1400,110 @@ main[data-dock="pinned"] .toasts {
 /* ============================================================
    空状态与输入卡
    ============================================================ */
-.empty-root {
+.composer-wrap[data-home] {
+  top: 0;
   display: flex;
-  flex: 1;
-  min-height: 0;
-  flex-direction: column;
   align-items: center;
-  justify-content: center;
-  /* 底部留白让问候整体上移, 不被悬浮输入卡压住; 右侧多 8px 与滚动条槽对齐 */
-  padding: 0 40px 180px 32px;
+  background: none;
+  padding: 0;
+}
+.composer-wrap[data-home] .composer-dock {
+  position: relative;
+}
+.composer-wrap[data-home] .popover {
+  max-height: 36vh;
+  max-width: calc(100vw - 112px);
+}
+.composer-wrap[data-home] .composer-context {
+  display: none;
 }
 .empty-greeting {
-  font-size: var(--fs-display);
-  font-weight: 600;
-  line-height: 1.3;
-  letter-spacing: -0.022em;
-  color: var(--fg);
+  position: absolute;
+  bottom: calc(100% + 24px);
+  width: 100%;
   text-align: center;
+  font-size: 24px;
+  font-weight: 600;
 }
 .empty-recent {
+  position: absolute;
+  top: calc(100% + 16px);
+  display: flex;
+  align-items: center;
+  gap: 8px;
   width: 100%;
-  max-width: 460px;
-  margin-top: 36px;
-  padding: 6px;
+  pointer-events: auto;
 }
-.empty-recent > button {
-  border-radius: 10px;
+.empty-recent button, .stage-tools button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 8px;
+  font-size: var(--fs-body);
+  color: var(--fg-2);
+}
+.empty-recent button:hover, .stage-tools button:hover {
+  background: var(--hover);
+}
+.empty-recent button[aria-pressed="true"] {
+  color: var(--fg);
+  background: var(--sel);
+  box-shadow: var(--shadow-sm);
+}
+.stage-tools {
+  display: flex;
+  flex: none;
+  margin-left: auto;
+}
+.stage-tools + .dock-face {
+  margin-left: 0;
+}
+.sess-row[data-recent] {
+  height: 52px;
+  line-height: 20px;
+}
+.sess-row[data-recent] .row-title > :first-child {
+  font-size: 14px;
+}
+.sess-row[data-recent] .row-tail {
+  align-self: flex-start;
+  margin-top: 8px;
+}
+@media (max-width: 1000px) {
+  .stage-tools, .stage-head .top-path { display: none; }
+  .stage-tools + .dock-face { margin-left: auto; }
+  .empty-recent { flex-wrap: wrap; }
+  .empty-recent button { max-width: 100%; }
+}
+@media (max-width: 700px) {
+  .shell-sessions {
+    position: absolute;
+    left: 52px;
+    top: 0;
+    bottom: 0;
+    z-index: 40;
+    max-width: calc(100% - 52px);
+  }
+  main { --col-w: calc(100% - 24px); }
+  .stage-head.top-row { padding: 0 132px 0 8px; gap: 4px; }
+  .stage-head .top-title { flex: 1; }
+  .stage-head .dock-face span { display: none; }
+  .empty-greeting { font-size: 20px; }
+  .empty-recent { align-items: flex-start; flex-direction: column; }
+  .composer { --fs-lead: 14px; }
+  .composer textarea { padding-inline: 12px; }
+  .steps-head { flex-wrap: wrap; height: auto; min-height: 28px; }
+  .steps-head .steps-tools { display: none; }
+  .composer-context, .composer-opt-chip .cv { display: none; }
+  .dock-head { padding-inline: 4px; gap: 0; }
+  .dock-head [role="tablist"] { min-width: 0; }
+  .dock-head [role="tab"] { padding-inline: 0; min-width: 0; }
+  .dock-head [role="tab"] svg, .dock-head .dock-pin[aria-disabled="true"] { display: none; }
+  .shell-sessions .bar:first-child { margin-top: var(--bar-h); }
+  .shell-sessions > div { padding-bottom: var(--bar-h); }
 }
 
 /* 输入卡容器: right 让出 8px 滚动条槽, 与会话列居中基准一致 */
@@ -1453,14 +1534,13 @@ main[data-dock="pinned"] .toasts {
   border: 1px solid var(--edge);
   border-radius: 24px;
   background: var(--card);
-  box-shadow: var(--shadow-md);
-  transition: box-shadow 0.2s var(--ease);
+  box-shadow: var(--shadow-sm);
   container-type: inline-size;
 }
-/* 聚焦: 不描边 (会变成一圈硬线), 只把阴影抬高一档 */
+/* 聚焦时用轻量强调色标出输入区域。 */
 .composer:focus-within,
 .composer[data-drop="true"] {
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--shadow-md), 0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent);
 }
 .composer-drop {
   position: absolute;

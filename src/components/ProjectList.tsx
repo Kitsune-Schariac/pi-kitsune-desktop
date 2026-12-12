@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Button, Input } from "./ui";
 import { useProjectsStore, pathEq, type SessionNode, type ProjectNode } from "../store/projects";
 import { useSessionStore, type SessionState } from "../store/session";
@@ -9,7 +9,7 @@ import { AgentBadge } from "./AgentBadge";
 import { AgentPickerMenu } from "./AgentPickerMenu";
 import {
   ChevronRight, ChevronDown, Trash2, Plus,
-  MessageSquare, FolderOpen, X,
+  MessageSquare, FolderOpen, X, Ellipsis, Pin,
 } from "lucide-react";
 import {
   isTempProject, parseSessionTs, recentGroupLabel, formatRecentTime,
@@ -27,6 +27,7 @@ export interface MenuItem {
 export function ContextMenu({ x, y, items, onClose }: {
   x: number; y: number; items: MenuItem[]; onClose: () => void;
 }) {
+  const menuRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const close = () => onClose();
     const esc = (e: KeyboardEvent) => e.key === "Escape" && onClose();
@@ -40,12 +41,21 @@ export function ContextMenu({ x, y, items, onClose }: {
     };
   }, [onClose]);
 
+  useEffect(() => {
+    const trigger = document.activeElement;
+    menuRef.current?.querySelector<HTMLButtonElement>("button:enabled")?.focus();
+    return () => {
+      if (trigger instanceof HTMLElement && document.activeElement === document.body) trigger.focus();
+    };
+  }, []);
+
   // 视口边缘回弹: 菜单约 160px 宽
   const left = Math.min(x, window.innerWidth - 170);
   const top = Math.min(y, window.innerHeight - items.length * 32 - 16);
 
   return (
     <div
+      ref={menuRef}
       className="popover fixed z-50 min-w-[168px] p-1 view-in-soft"
       style={{ left, top }}
       onClick={(e) => e.stopPropagation()}
@@ -90,7 +100,7 @@ function sessionTitle(s: SessionNode): string {
 // 打开中会话 (磁盘尚无记录) 的标题: 第一条 user 消息截断, 还没发过消息显示"新会话"
 function openSessionTitle(s: SessionState): string {
   const first = s.entries.find((e) => e.kind === "message" && e.role === "user")?.text?.trim();
-  return (first ? first.slice(0, 40) : "新会话") || "新会话";
+  return s.sessionName || (first ? first.slice(0, 40) : "新会话") || "新会话";
 }
 
 // 打开中但磁盘会话列表里没有的会话: 按 cwd 挂到对应项目下 (新会话未落盘 / 已落盘未刷新)
@@ -113,7 +123,7 @@ type FlatHit =
 
 // 会话行 (树模式 + 拍平模式共用): 32px 单行, 前置 Agent 徽标, 右侧状态三态 (工作中呼吸点 /
 // 完成未读实心圆点 / 默认时间); 选中底色 ≠ 活跃。最近视图在标题后补灰字项目名 (project)。
-// 删除钮叠在状态位上 (index.css .row-tail / .row-act): 悬停或键盘聚焦时互换, 触屏常显, 行高零变化
+// 操作钮叠在状态位上 (index.css .row-tail / .row-act): 悬停或键盘聚焦时互换, 触屏常显, 行高零变化
 function SessionRow({
   title,
   leading,
@@ -122,7 +132,6 @@ function SessionRow({
   isActive,
   right,
   onOpen,
-  onDelete,
   onContext,
 }: {
   title: string;
@@ -136,14 +145,14 @@ function SessionRow({
   /** 右侧状态位: "spinner" 工作中 / "dot" 完成未读 / 时间字符串 / null 无 (新会话显示弱字) */
   right: "spinner" | "dot" | string | null;
   onOpen: () => void;
-  onDelete: () => void;
   /** 右键菜单: 传出原生事件供定位 */
-  onContext: (e: React.MouseEvent) => void;
+  onContext: (e: Pick<React.MouseEvent, "clientX" | "clientY">) => void;
 }) {
   return (
     <div
       role="button"
       tabIndex={0}
+      data-recent={project ? true : undefined}
       className={`sess-row group relative flex cursor-pointer items-center gap-2 rounded-md h-8 px-2 text-body transition duration-fast ease-out ${
         isActive
           ? "sel font-medium"
@@ -151,7 +160,7 @@ function SessionRow({
       }`}
       onClick={onOpen}
       onKeyDown={(e) => {
-        // 只响应行本身: 焦点在删除钮上时 Enter 走按钮自己的点击
+        // 只响应行本身: 焦点在操作钮上时 Enter 走按钮自己的点击
         if (e.target !== e.currentTarget) return;
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
@@ -165,14 +174,10 @@ function SessionRow({
     >
       {leading}
       <span className="row-title min-w-0 flex-1 truncate" title={hint ?? title}>
-        {title}
+        <span className="block truncate">{title}</span>
+        {project && <span className="block truncate text-label font-normal text-fg-3" title={project}>{project}</span>}
       </span>
-      {project && (
-        <span className="max-w-[84px] shrink-0 truncate text-label font-normal text-fg-3" title={project}>
-          {project}
-        </span>
-      )}
-      {/* 右侧状态位: 常驻占位保布局稳定, 悬停 / 键盘聚焦时淡出让位给删除钮 */}
+      {/* 右侧状态位: 常驻占位保布局稳定, 悬停 / 键盘聚焦时淡出让位给操作钮 */}
       <span className="row-tail justify-center">
         {right === "spinner" ? (
           // 运行中符号: 呼吸圆点 (全站统一的运行态)
@@ -182,19 +187,21 @@ function SessionRow({
         ) : right === null ? (
           <span className="text-meta text-fg-4">新会话</span>
         ) : (
-          <span className="text-label tabular-nums text-fg-3">{right}</span>
+          <span className={right === "需处理" ? "text-label font-medium text-warn" : "text-label tabular-nums text-fg-3"}>{right}</span>
         )}
       </span>
       <button
         onClick={(e) => {
           e.stopPropagation();
-          onDelete();
+          const rect = e.currentTarget.getBoundingClientRect();
+          onContext({ clientX: rect.left, clientY: rect.bottom });
         }}
         className="row-act row-del"
-        title="删除会话"
-        aria-label={`删除会话 ${title}`}
+        title="会话操作"
+        aria-haspopup="true"
+        aria-label={`会话操作 ${title}`}
       >
-        <Trash2 className="h-3 w-3" />
+        <Ellipsis className="h-4 w-4" />
       </button>
     </div>
   );
@@ -242,6 +249,24 @@ export function ProjectList({
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [dragIndex, setDragIndex] = useState<number | null>(null);
+  const [pinnedPaths, setPinnedPaths] = useState<string[]>(() => {
+    try {
+      const paths: unknown = JSON.parse(localStorage.getItem("kitsune.pinnedSessions") ?? "[]");
+      return Array.isArray(paths) ? paths.filter((v): v is string => typeof v === "string") : [];
+    } catch { return []; }
+  });
+  const pinItem = (path: string) => {
+    const pinned = pinnedPaths.includes(path);
+    return {
+      label: pinned ? "取消置顶" : "在最近会话中置顶", icon: Pin,
+      onClick: () => {
+        const next = pinned ? pinnedPaths.filter((p) => p !== path) : [...pinnedPaths, path];
+        setPinnedPaths(next);
+        try { localStorage.setItem("kitsune.pinnedSessions", JSON.stringify(next)); } catch { /* 本次窗口仍可用 */ }
+      },
+    };
+  };
+  const isPinned = (h: FlatHit) => h.kind === "disk" && pinnedPaths.includes(h.s.session_path);
   const [recentLimit, setRecentLimit] = useState(RECENT_PAGE);
   const [tempOpen, setTempOpen] = useState(() => localStorage.getItem(TEMP_GROUP_KEY) === "1");
 
@@ -313,10 +338,10 @@ export function ProjectList({
   // 最近视图: 全量拍平 → 时间降序 → 按页截断 → 今天 / 本周 / 更早分组。
   // 先截断再分组, 保证「显示更多」展开的是全局下一段而不是某一组的尾巴
   const recentSorted =
-    mode === "recent" && !searching ? [...flatHits].sort((a, b) => recentRank(b) - recentRank(a)) : [];
+    mode === "recent" && !searching ? [...flatHits].sort((a, b) => Number(isPinned(b)) - Number(isPinned(a)) || recentRank(b) - recentRank(a)) : [];
   const recentGroups: { label: string; items: FlatHit[] }[] = [];
   for (const h of recentSorted.slice(0, recentLimit)) {
-    const label = recentGroupLabel(recentRank(h));
+    const label = isPinned(h) ? "置顶" : recentGroupLabel(recentRank(h));
     const tail = recentGroups[recentGroups.length - 1];
     if (tail && tail.label === label) tail.items.push(h);
     else recentGroups.push({ label, items: [h] });
@@ -411,7 +436,9 @@ export function ProjectList({
       ? sessionOrder.find((sid) => pathEq(sessions[sid]?.sessionPath, diskHit.s.session_path))
       : openHit!.sid;
     const isActive = openId === activeSessionId;
+    const live = openId ? sessions[openId] : undefined;
     const right: "spinner" | "dot" | string | null =
+      live && (live.promptRequests.length || live.permissionRequests.length) ? "需处理" :
       openId && sessions[openId]?.isStreaming
         ? "spinner"
         : openId && sessions[openId]?.hasUnread
@@ -422,15 +449,14 @@ export function ProjectList({
               : formatTime(diskHit.s.timestamp)
             : null;
     const agentKind = diskHit ? diskHit.s.agent_kind : openHit!.s.agentKind;
-    // 最近视图一行要放标题 + 项目名 + 时间, 再加 Agent 徽标标题只剩五六个字: 按原型不放徽标,
-    // Agent 写进悬停提示; 项目树和搜索结果仍带徽标
+    // 最近视图第二行展示项目，项目树和搜索结果保留 Agent 徽标。
     const showProject = Boolean(opts?.showProject);
     return (
       <SessionRow
         key={diskHit ? diskHit.s.session_path : `open:${openHit!.sid}`}
         leading={showProject ? undefined : <AgentBadge kind={agentKind} />}
         project={showProject ? hit.p.display_name : undefined}
-        title={title}
+        title={live?.sessionName || title}
         hint={
           showProject
             ? `${title}\n${AGENT_META[normalizeAgentKind(agentKind)].badge} · ${hit.p.display_name}`
@@ -443,11 +469,6 @@ export function ProjectList({
           if (diskHit) void handleOpenSession(diskHit.p.path, diskHit.s);
           else setActiveSession(openHit!.sid);
         }}
-        onDelete={() =>
-          diskHit
-            ? handleDeleteSession(diskHit.p.path, diskHit.s)
-            : (stopSession(openHit!.sid), removeSessionState(openHit!.sid))
-        }
         onContext={(e) => {
           if (diskHit) {
             const open = sessionOrder.find((sid) =>
@@ -456,6 +477,7 @@ export function ProjectList({
             setCtx({
               x: e.clientX, y: e.clientY,
               items: [
+                pinItem(diskHit.s.session_path),
                 { label: "打开", icon: FolderOpen, onClick: () => handleOpenSession(diskHit.p.path, diskHit.s) },
                 {
                   label: "重命名",
@@ -617,16 +639,16 @@ export function ProjectList({
                 <SessionRow
                   key={s.session_path}
                   leading={<AgentBadge kind={s.agent_kind} />}
-                  title={sessionTitle(s)}
+                  title={(openId && sessions[openId]?.sessionName) || sessionTitle(s)}
                   isActive={isActive}
                   right={right}
                   onOpen={() => handleOpenSession(p.path, s)}
-                  onDelete={() => handleDeleteSession(p.path, s)}
                   onContext={(e) => {
                     const open = sessionOrder.find((sid) => pathEq(sessions[sid]?.sessionPath, s.session_path));
                     setCtx({
                       x: e.clientX, y: e.clientY,
                       items: [
+                        pinItem(s.session_path),
                         { label: "打开", icon: FolderOpen, onClick: () => handleOpenSession(p.path, s) },
                         {
                           label: "重命名",
@@ -660,10 +682,6 @@ export function ProjectList({
                 onOpen={() => {
                   useRoomsStore.getState().closeActiveRoom();
                   setActiveSession(sid);
-                }}
-                onDelete={() => {
-                  stopSession(sid);
-                  removeSessionState(sid);
                 }}
                 onContext={(e) => {
                   setCtx({

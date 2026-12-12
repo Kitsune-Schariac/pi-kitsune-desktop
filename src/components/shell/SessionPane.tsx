@@ -29,8 +29,8 @@ const AGENT_FILTERS: { value: AgentFilter; label: string }[] = [
  * 会话列表 (第二列): 列表之前只有两层控件 —— 顶行 (搜索 + 新建) 和控件行 (最近 / 项目 + 筛选钮)。
  * 后端筛选收进筛选菜单; 群聊并入列表体与项目一起滚动。收起与拖拽调宽由 paneOpen / 右缘手柄控制。
  */
-export function SessionPane() {
-  const paneOpen = useUiStore((s) => s.paneOpen);
+export function SessionPane({ yieldPane }: { yieldPane: boolean }) {
+  const paneOpen = useUiStore((s) => s.paneOpen) && !yieldPane;
   const listMode = useUiStore((s) => s.listMode);
   const setListMode = useUiStore((s) => s.setListMode);
   const agentFilter = useUiStore((s) => s.agentFilter);
@@ -69,11 +69,14 @@ export function SessionPane() {
       const covered = !!document.querySelector("[data-overlay]");
       if (e.key !== "/" || typing || covered || e.metaKey || e.ctrlKey || e.altKey) return;
       e.preventDefault();
-      searchRef.current?.focus();
+      const ui = useUiStore.getState();
+      if (yieldPane) ui.setInspectorOpen(false);
+      if (!ui.paneOpen) ui.togglePane();
+      requestAnimationFrame(() => searchRef.current?.focus());
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [yieldPane]);
 
   // 筛选菜单: 打开时焦点进当前选中项; 点菜单和按钮以外的地方收起 (焦点随点击自然转走, 不拉回按钮)
   useEffect(() => {
@@ -123,12 +126,12 @@ export function SessionPane() {
 
   return (
     <aside
+      inert={!paneOpen}
       data-pane={paneOpen ? "open" : "closed"}
       style={{ width: paneOpen ? width : 0 }}
       className="shell-sessions relative shrink-0 overflow-hidden"
     >
-      {/* 内层锁死展开宽度: 收起动画压缩外框时内容不跟着变形 (只被裁切) */}
-      <div className="flex h-full flex-col" style={{ width }}>
+      <div className="flex h-full w-full flex-col">
         {/* 顶行与主区顶行同为 48px, 空白处可拖动窗口 (搜索框、按钮自动排除) */}
         <div className="bar gap-1 px-2" data-tauri-drag-region="deep">
           <label className="side-search">

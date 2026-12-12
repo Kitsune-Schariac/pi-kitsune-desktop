@@ -1,6 +1,9 @@
 import { useSessionStore } from "../../store/session";
 import { useBridgeStore } from "../../store/bridge";
 import { AgentBadge } from "../AgentBadge";
+import { useGitStore } from "../../store/git";
+import { useUiStore } from "../../store/ui";
+import { FolderTree, GitBranch } from "lucide-react";
 import { DockFace } from "./Inspector";
 
 /** 路径最后一段 (项目名展示用): 兼容 Windows 反斜杠 */
@@ -8,12 +11,7 @@ function baseName(p: string): string {
   return p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 }
 
-/**
- * 单聊顶行 (原标题栏并入这里): Agent 标识 + 目录名 + 完整路径 + 右上角收纳入口。
- * 会话名不上顶行 (侧栏选中行能看到, 悬停目录名也提示); 运行中 / 需处理由入口显示,
- * 桥接、自动唤醒、停止子代理、关闭会话、写租约都收进卡片 (shell/DockFooter)。
- * 整行可拖动窗口 (deep), 按钮自动排除; 右侧 140px 留给窗口三键。
- */
+/** 标题优先展示会话名，完整路径保留在悬停提示中。 */
 export function StageHead() {
   const active = useSessionStore((s) =>
     s.activeSessionId ? s.sessions[s.activeSessionId] : null,
@@ -23,6 +21,12 @@ export function StageHead() {
     activeSessionId ? (s.wakeupByOwner[activeSessionId] ?? null) : null,
   );
 
+  const changes = useGitStore((s) => active ? s.statusByCwd[active.cwd]?.files.length : undefined);
+  const showTab = (tab: "files" | "git") => {
+    const ui = useUiStore.getState();
+    ui.setInspectorTab(tab);
+    ui.setInspectorOpen(true, { focus: true });
+  };
   if (!active) return null;
 
   // 「需处理」= 原来会话头出现「继续运行」按钮的时候: 自动唤醒熔断, 或中止后有待处理的子代理通知
@@ -31,17 +35,23 @@ export function StageHead() {
       (wakeupState.circuitBroken || (wakeupState.pausedByAbort && wakeupState.pendingInboxCount > 0)),
   );
   const dir = baseName(active.cwd);
+  const title = active.sessionName || active.entries.find((e) => e.role === "user")?.text?.split("\n")[0] || "新会话";
 
   return (
     <header className="stage-head top-row" data-tauri-drag-region="deep">
       <AgentBadge kind={active.agentKind} size="md" />
-      <h1 className="top-title" title={`${active.sessionName || dir} · ${active.cwd}`}>
-        {dir}
+      <h1 className="top-title" title={`${title} · ${active.cwd}`}>
+        {title}
       </h1>
       <span className="top-path" data-path title={active.cwd}>
-        {active.cwd}
+        {dir}
       </span>
-      <DockFace status={active.isStreaming ? "running" : needsAttention ? "attention" : "idle"} />
+      <div className="stage-tools">
+        <button title="项目文件" onClick={() => showTab("files")}><FolderTree size={16} />文件</button>
+        {!!changes && <button title="查看工作区变更" onClick={() => showTab("git")}><GitBranch size={16} />变更 {changes}</button>}
+      </div>
+      <DockFace status={needsAttention || active.permissionRequests.length || active.promptRequests.length
+        ? "attention" : active.isStreaming ? "running" : "idle"} />
     </header>
   );
 }

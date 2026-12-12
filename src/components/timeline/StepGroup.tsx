@@ -67,6 +67,21 @@ interface StepGroupProps {
  */
 export const StepGroup = memo(function StepGroup({ entries, selectedId, revealSeq, onStepClick }: StepGroupProps) {
   const stats = groupStats(entries);
+  // 只汇总工具实际返回的补丁。write 的内容长度不能代表覆盖文件时的净增行数。
+  let added = 0;
+  let deleted = 0;
+  const paths = new Set<string>();
+  for (const entry of entries) {
+    if (entry.status !== "done" || !["edit", "write"].includes(entry.toolName ?? "")) continue;
+    const args = entry.args as { path?: unknown; file_path?: unknown } | null;
+    const path = args?.path ?? args?.file_path;
+    if (typeof path === "string" && path) paths.add(path);
+    if (entry.toolName === "edit") {
+      const diff = stepDiffStat(entry);
+      added += diff?.add ?? 0;
+      deleted += diff?.del ?? 0;
+    }
+  }
   const [open, setOpen] = useState(stats.errors > 0 || stats.running);
 
   useEffect(() => {
@@ -109,7 +124,13 @@ export const StepGroup = memo(function StepGroup({ entries, selectedId, revealSe
           <span className="steps-title">
             {stats.running ? "执行中" : "执行"} {entries.length} 步
           </span>
-          <span className="steps-tools">{toolText}</span>
+          <span className="steps-tools" title={toolText}>{toolText}</span>
+          {!stats.running && paths.size > 0 && (
+            <span className="shrink-0 text-label" title={Array.from(paths).join("\n")}>
+              修改 {paths.size} 个文件
+              {added + deleted > 0 && <span title="编辑步骤累计增删行数"> · +{added} −{deleted}</span>}
+            </span>
+          )}
           {stats.errors > 0 && <span className="steps-err">{stats.errors} 失败</span>}
           {/* 运行中不写耗时: 组还没跑完, 写部分和只会误导 */}
           {!stats.running && stats.total != null ? (

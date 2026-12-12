@@ -41,6 +41,9 @@ export const THINKING_LEVEL_LABELS: Record<string, string> = {
   ultra: "超限 (ultra)",
 };
 
+// 紧凑工具栏只显示中文，菜单配置和底层协议仍保留原始档位。
+export const shortThinkingLabel = (level: string) => THINKING_LEVEL_LABELS[level]?.split(" (")[0] ?? level;
+
 /** 推导某后端 + 选中模型下可用的思考深度档位列表 */
 export function resolveThinkingLevels(
   agentKind: AgentKind,

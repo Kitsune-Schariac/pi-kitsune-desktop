@@ -80,7 +80,7 @@ interface UiStore {
 const initialDockPinned = readDockPinned();
 
 export const useUiStore = create<UiStore>((set) => ({
-  paneOpen: readPaneOpen(),
+  paneOpen: window.innerWidth >= 700 && readPaneOpen(),
   listMode: readListMode(),
   agentFilter: "all",
   inspectorOpen: initialDockPinned,

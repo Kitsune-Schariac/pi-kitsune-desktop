@@ -3,7 +3,6 @@ import { useSessionStore } from "./store/session";
 import { useProjectsStore } from "./store/projects";
 import { Timeline } from "./components/timeline/Timeline";
 import { InputBar } from "./components/InputBar";
-import { EmptyState } from "./components/EmptyState";
 import { ChaosLoader } from "./components/ChaosLoader";
 import { Rail } from "./components/shell/Rail";
 import { SessionPane } from "./components/shell/SessionPane";
@@ -43,6 +42,15 @@ export default function App() {
   const respondPermission = useSessionStore((s) => s.respondPermission);
   const notifications = useSessionStore((s) => s.notifications);
   const dismissNotification = useSessionStore((s) => s.dismissNotification);
+  const inspectorOpen = useUiStore((s) => s.inspectorOpen);
+  const [compact, setCompact] = useState(() => window.innerWidth < 1280);
+  useEffect(() => {
+    const update = () => setCompact(window.innerWidth < 1280);
+    window.addEventListener("resize", update);
+    return () => window.removeEventListener("resize", update);
+  }, []);
+  // 自动让位不覆盖保存的侧栏偏好。
+  const yieldPane = compact && inspectorOpen && Boolean(active || activeRoom);
   const clearStep = useUiStore((s) => s.clearStep);
   const setInspectorTab = useUiStore((s) => s.setInspectorTab);
   const setInspectorOpen = useUiStore((s) => s.setInspectorOpen);
@@ -59,6 +67,7 @@ export default function App() {
   const [panel, setPanel] = useState<PanelKind>(null);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("theme");
   // 空状态: 项目选择器的选中值 (InputBar 发送时自动建会话用)
+  const [creating, setCreating] = useState(false);
   const [emptyProject, setEmptyProject] = useState("");
   // 悬浮输入卡高度: 动态撑开消息区底部留白, 避免高输入框遮挡最后一条消息
   const [inputBarH, setInputBarH] = useState(0);
@@ -92,10 +101,11 @@ export default function App() {
     }
   }, [fleetPanelRequest, setInspectorTab, setInspectorOpen]);
 
+  const streaming = active?.isStreaming ?? false;
   // Git 状态拉取: cwd 变化拉一次 (检查器 Git 页签徽标与文件树状态常驻显示需要 status)
   useEffect(() => {
-    if (cwd) loadGitStatus(cwd);
-  }, [cwd]);
+    if (cwd && !streaming) void loadGitStatus(cwd);
+  }, [cwd, streaming, loadGitStatus]);
 
   /** Rail 的统计/桌宠/设置入口: 打开设置窗并定位分区 */
   const openSettings = (section: SettingsSection) => {
@@ -108,8 +118,8 @@ export default function App() {
       {/* 外壳 (框架 C): 图标轨 | 会话列表 | 主区; 原独立标题栏并进各列 48px 顶行 (都可拖动窗口),
           窗口三键是压在所有覆盖层之上的独立一层; 检查器收进主区右上角的收纳卡片 */}
       <div id="app-root" className="fixed inset-0 z-10 flex overflow-hidden text-fg">
-        <Rail onOpenPanel={setPanel} onOpenSettings={openSettings} />
-        <SessionPane />
+        <Rail yieldPane={yieldPane} onOpenPanel={setPanel} onOpenSettings={openSettings} />
+        <SessionPane yieldPane={yieldPane} />
         {/* 主区: 底色用 --bg; data-dock / --dock-w 由收纳卡片写入, 驱动让位与通知条位移 */}
         <main className="relative flex min-w-0 flex-1 flex-col bg-bg">
           {activeRoom ? (
@@ -118,7 +128,7 @@ export default function App() {
               <RoomTimeline meta={activeRoom} inputBarH={inputBarH} />
               <RoomInputBar meta={activeRoom} onHeightChange={setInputBarH} />
             </>
-          ) : isSwitching ? (
+          ) : isSwitching && !creating ? (
             <>
               {/* 切换中 / 空状态也要有顶行: 窗口靠它拖动 */}
               <div className="top-row" data-tauri-drag-region="deep" />
@@ -136,24 +146,20 @@ export default function App() {
                 </div>
               )}
               <Timeline inputBarH={inputBarH} />
-              <InputBar
-                emptyProject={emptyProject}
-                onEmptyProjectChange={setEmptyProject}
-                onHeightChange={setInputBarH}
-                onOpenPanel={setPanel}
-              />
             </>
           ) : (
-            <>
-              <div className="top-row" data-tauri-drag-region="deep" />
-              <EmptyState />
-              <InputBar
-                emptyProject={emptyProject}
-                onEmptyProjectChange={setEmptyProject}
-                onHeightChange={setInputBarH}
-                onOpenPanel={setPanel}
-              />
-            </>
+            <div className="top-row" data-tauri-drag-region="deep" />
+          )}
+          {/* 首页新建会话期间保留输入框与草稿。 */}
+          {!activeRoom && (!isSwitching || creating) && (
+            <InputBar
+              creating={creating}
+              onCreatingChange={setCreating}
+              emptyProject={emptyProject}
+              onEmptyProjectChange={setEmptyProject}
+              onHeightChange={setInputBarH}
+              onOpenPanel={setPanel}
+            />
           )}
           {/* 扩展 notify 通知条: 挂进主区右上 (顶行下方), 卡片展开时整体让到卡片左边 —
               详情与合并规则见 NotificationToasts */}
